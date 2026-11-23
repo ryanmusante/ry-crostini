@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# ry-crostini.sh v8.1.43 — Crostini post-install bootstrap for Lenovo Duet 5 (SC7180P aarch64). See README.md.
+# ry-crostini.sh v8.2.0 (2026-11-19) — Crostini post-install bootstrap for Lenovo Duet 5 (SC7180P aarch64). See README.md.
 
 set -euo pipefail
 # Propagate ERR trap to functions/subshells; inherit errexit in $(command substitution)
@@ -10,7 +10,7 @@ umask 022
 
 # Constants
 readonly SCRIPT_NAME="ry-crostini.sh"
-readonly SCRIPT_VERSION="8.1.43"
+readonly SCRIPT_VERSION="8.2.0"
 readonly EXPECTED_ARCH="aarch64"
 _log_ts="$(date +%Y%m%d-%H%M%S)" || { printf 'FATAL: date failed\n' >&2; exit 1; }
 # Not readonly — _parallel_check_tools subshells must reassign to /dev/null
@@ -53,18 +53,9 @@ _handle_signal() {
     esac
 }
 
-# Cleanup trap
-# shellcheck disable=SC2317,SC2329
-cleanup() {
-    local rc=$?
-    # Prevent recursive cleanup from nested signals
-    trap - EXIT INT TERM HUP QUIT WINCH
-    # Disable set -e inside cleanup to guarantee full execution.
-    set +e
-    # Restore terminal scroll region before any output
-    _progress_cleanup
-    # Strip ANSI escape codes from log file (single-pass; replaces racy per-line sed)
-    _strip_log_ansi
+# _cleanup_children: stop the sudo keepalive and parallel tool checks, restore the tty
+# shellcheck disable=SC2329  # called from the cleanup trap handler
+_cleanup_children() {
     # Stop sudo credential keepalive (disowned; kill by raw PID — no wait possible after disown).
     if [[ -n "${_SUDO_KEEPALIVE_PID:-}" ]] && kill -0 "$_SUDO_KEEPALIVE_PID" 2>/dev/null; then
         kill "$_SUDO_KEEPALIVE_PID" 2>/dev/null || true
@@ -81,10 +72,17 @@ cleanup() {
     if [[ -n "${_PARALLEL_TMPDIR:-}" && -d "${_PARALLEL_TMPDIR:-}" ]]; then
         rm -rf -- "$_PARALLEL_TMPDIR" 2>/dev/null || true
     fi
-    # PID-scoped tmpfile sweep — 24 of 26 write sites are pipeline-fed, and a subshell cannot assign to the parent.
-    find "$HOME" -name ".tmp_${$}_*" -type f -delete 2>/dev/null || true
-    sudo -n find /etc/apt /etc/systemd /etc/default /etc/profile.d -maxdepth 3 \
-        -name ".tmp_${$}_*" -type f -delete 2>/dev/null || true
+}
+
+# _cleanup_files: sweep this run's tmpfiles, then release the lock it holds
+# shellcheck disable=SC2329  # called from the cleanup trap handler
+_cleanup_files() {
+    # PID-scoped tmpfile sweep (24 of 26 write sites are pipeline-fed); every write happens under the lock.
+    if $_LOCK_ACQUIRED; then
+        find "$HOME" -maxdepth 4 -name ".tmp_${$}_*" -type f -delete 2>/dev/null || true
+        sudo -n find /etc/apt /etc/systemd /etc/default /etc/profile.d -maxdepth 3 \
+            -name ".tmp_${$}_*" -type f -delete 2>/dev/null || true
+    fi
     # Abandoned write_file_sudo tmpfile from the 2 redirect-fed sites. Name-validated before sudo rm.
     if [[ -n "${_SUDO_TMPFILE:-}" ]]; then
         if [[ "$_SUDO_TMPFILE" == */.tmp_* ]]; then
@@ -99,6 +97,12 @@ cleanup() {
         find "$LOCK_FILE" -maxdepth 1 -type f -delete 2>/dev/null || true
         rmdir "$LOCK_FILE" 2>/dev/null || true
     fi
+}
+
+# _cleanup_report RC: name the next step for a nonzero exit
+# shellcheck disable=SC2329  # called from the cleanup trap handler
+_cleanup_report() {
+    local rc=$1
     if [[ "$rc" -ne 0 ]]; then
         if [[ "${_had_failures:-0}" -gt 0 ]]; then
             # Exited due to verification failures — steps 1-10 are complete
@@ -114,6 +118,23 @@ cleanup() {
             fi
         fi
     fi
+}
+
+# Cleanup trap
+# shellcheck disable=SC2317,SC2329
+cleanup() {
+    local rc=$?
+    # Prevent recursive cleanup from nested signals
+    trap - EXIT INT TERM HUP QUIT WINCH
+    # Disable set -e inside cleanup to guarantee full execution.
+    set +e
+    # Restore terminal scroll region before any output
+    _progress_cleanup
+    # Strip ANSI escape codes from log file (single-pass; replaces racy per-line sed)
+    _strip_log_ansi
+    _cleanup_children
+    _cleanup_files
+    _cleanup_report "$rc"
     # Re-raise caught signal for 128+N exit code. Allowlist defends against $_received_signal clobber.
     if [[ -n "${_received_signal:-}" ]]; then
         case "$_received_signal" in
@@ -240,6 +261,7 @@ err() {
     printf '%s\n' "$msg" >&2
 }
 die()  { err "$*"; exit 1; }
+die_usage() { err "$*"; exit 2; }
 
 # _read_os_release: print one /etc/os-release field with fallback. Sourced in a subshell.
 _read_os_release() {
@@ -272,10 +294,17 @@ logprintf() {
 
 # _prompt: interactive prompt to stderr + log. Callers MUST use literal format strings.
 _prompt() {
+    local _msg _c
     # shellcheck disable=SC2059
-    printf "$@" >&2
-    # shellcheck disable=SC2059
-    printf "$@" >> "$LOG_FILE" 2>/dev/null || true
+    printf -v _msg "$@"
+    # Colors follow the stdout TTY test; strip them when stderr is not a terminal
+    if [[ ! -t 2 ]]; then
+        for _c in "$RED" "$GREEN" "$YELLOW" "$BOLD" "$RESET"; do
+            if [[ -n "$_c" ]]; then _msg="${_msg//"$(printf '%b' "$_c")"/}"; fi
+        done
+    fi
+    printf '%s' "$_msg" >&2
+    printf '%s' "$_msg" >> "$LOG_FILE" 2>/dev/null || true
 }
 
 # _cleanup_warn: log helper safe inside cleanup/trap. Uses $SECONDS (builtin, no subprocess).
@@ -372,7 +401,7 @@ run() {
     local _ps=("${PIPESTATUS[@]}")
     rc=${_ps[0]}
     local _tee_rc=${_ps[1]:-0}
-    # Restore caller's shell options; pipefail BEFORE errexit (see CHANGELOG 3.8.0)
+    # Restore caller's shell options; pipefail before errexit, so a failing restore cannot trip set -e
     if $_prev_pf; then set -o pipefail; fi
     if $_prev_e; then set -e; fi
     if [[ "$_tee_rc" -ne 0 ]]; then
@@ -471,6 +500,48 @@ declare -A _TOOL_VER_FLAG=(
     [gnome-disks]=""
     [vulkaninfo]="--version"
 )
+# _tool_version CMD FLAG: print the first meaningful version line CMD prints for FLAG
+_tool_version() {
+    local cmd="$1" flag="$2" ver=""
+    # Some tools (java, scummvm) output version to stderr; try stdout first
+    # shellcheck disable=SC2086
+    ver="$(timeout 5 "$cmd" $flag 2>/dev/null | head -n 1)" || true
+    # Some tools (e.g. 7z i on older p7zip) emit a blank first line before the version banner.
+    if [[ -z "$ver" ]]; then
+        # shellcheck disable=SC2086
+        ver="$(timeout 5 "$cmd" $flag 2>/dev/null | grep -m1 .)" || true
+    fi
+    if [[ -z "$ver" ]]; then
+        # Capture stderr-only (no pipe — avoids SIGPIPE on large output)
+        local _raw
+        # shellcheck disable=SC2086
+        _raw="$(timeout 5 "$cmd" $flag 2>&1 1>/dev/null)" || true
+        ver="${_raw%%$'\n'*}"
+        # Skip leading noise (e.g. unzip "caution:" or label-only version lines)
+        if [[ "$ver" == caution:* || "$ver" == [Ww]arning:* || \
+              ( "$ver" == *[Vv]ersion* && "$ver" == *: && ! "$ver" =~ [0-9] ) ]]; then
+            _raw="${_raw#*$'\n'}"
+            ver="${_raw%%$'\n'*}"
+        fi
+    fi
+    printf '%s' "$ver"
+}
+
+# _version_is_bad VER: succeed when VER is empty or reads as an error or usage message
+_version_is_bad() {
+    local ver="$1"
+    if [[ -z "$ver" ]]; then
+        return 0
+    elif [[ "$ver" == *"illegal option"* || "$ver" == *"Invalid option"* || \
+            "$ver" == *"Unknown option"* || "$ver" == *"bad command line"* || \
+            "$ver" == *"unrecognized option"* || "$ver" == *"invalid option"* || \
+            "$ver" == ERROR:* || "$ver" == error:* || \
+            "$ver" == "usage:"* || "$ver" == Usage:* ]]; then
+        return 0
+    fi
+    return 1
+}
+
 check_tool() {
     local name="$1" cmd="$2"
     if command -v "$cmd" &>/dev/null; then
@@ -484,40 +555,12 @@ check_tool() {
 
         # An empty override means present-only: skip the version probe entirely (see the _bad branch).
         if [[ -n "$flag" ]]; then
-            # Some tools (java, scummvm) output version to stderr; try stdout first
-            # shellcheck disable=SC2086
-            ver="$(timeout 5 "$cmd" $flag 2>/dev/null | head -1)" || true
-            # Some tools (e.g. 7z i on older p7zip) emit a blank first line before the version banner.
-            if [[ -z "$ver" ]]; then
-                # shellcheck disable=SC2086
-                ver="$(timeout 5 "$cmd" $flag 2>/dev/null | grep -m1 .)" || true
-            fi
-            if [[ -z "$ver" ]]; then
-                # Capture stderr-only (no pipe — avoids SIGPIPE on large output)
-                local _raw
-                # shellcheck disable=SC2086
-                _raw="$(timeout 5 "$cmd" $flag 2>&1 1>/dev/null)" || true
-                ver="${_raw%%$'\n'*}"
-                # Skip leading noise (e.g. unzip "caution:" or label-only version lines)
-                if [[ "$ver" == caution:* || "$ver" == [Ww]arning:* || \
-                      ( "$ver" == *[Vv]ersion* && "$ver" == *: && ! "$ver" =~ [0-9] ) ]]; then
-                    _raw="${_raw#*$'\n'}"
-                    ver="${_raw%%$'\n'*}"
-                fi
-            fi
+            ver="$(_tool_version "$cmd" "$flag")"
         fi
 
         # Detect error output masquerading as a version string
         local _bad=0
-        if [[ -z "$ver" ]]; then
-            _bad=1
-        elif [[ "$ver" == *"illegal option"* || "$ver" == *"Invalid option"* || \
-                "$ver" == *"Unknown option"* || "$ver" == *"bad command line"* || \
-                "$ver" == *"unrecognized option"* || "$ver" == *"invalid option"* || \
-                "$ver" == ERROR:* || "$ver" == error:* || \
-                "$ver" == "usage:"* || "$ver" == Usage:* ]]; then
-            _bad=1
-        fi
+        _version_is_bad "$ver" && _bad=1
 
         if (( _bad )); then
             if [[ -v "_TOOL_VER_FLAG[$cmd]" && -z "${_TOOL_VER_FLAG["$cmd"]}" ]]; then
@@ -554,6 +597,31 @@ check_file() {
 }
 
 # _parallel_check_tools "display_name|command" ...: concurrent check_tool with ordered replay
+# _pct_replay DIR: print and log each check's output in order, summing its counter sentinels
+_pct_replay() {
+    local _pct_dir="$1"
+    # Replay output in order; sum counters from sentinel lines
+    local _pct_f _pct_line _pct_p _pct_fl _pct_w
+    for _pct_f in "${_pct_dir}/"*; do
+        [[ -f "$_pct_f" ]] || continue
+        while IFS= read -r _pct_line; do
+            if [[ "$_pct_line" == $'\x01'* ]]; then
+                read -r _pct_p _pct_fl _pct_w <<< "${_pct_line#$'\x01'}"
+                # shellcheck disable=SC2031  # main-shell scope; the _parallel_check_tools taint is contained
+                ((_verify_pass += _pct_p)) || true
+                # shellcheck disable=SC2031
+                ((_verify_fail += _pct_fl)) || true
+                # shellcheck disable=SC2031
+                ((_verify_warn += _pct_w)) || true
+            else
+                printf '%s\n' "$_pct_line"
+                # shellcheck disable=SC2031  # LOG_FILE is main-shell here
+                printf '%s\n' "$_pct_line" >> "$LOG_FILE" 2>/dev/null || true
+            fi
+        done < "$_pct_f"
+    done
+}
+
 _parallel_check_tools() {
     local _pct_dir _pct_n=0 _pct_pids=()
     _pct_dir="$(mktemp -d "${TMPDIR:-/tmp}/ry-ct-XXXXXX")" || {
@@ -588,32 +656,13 @@ _parallel_check_tools() {
     wait "${_pct_pids[@]}" 2>/dev/null || true
     _PARALLEL_PIDS=()
 
-    # Replay output in order; sum counters from sentinel lines
-    local _pct_f _pct_line _pct_p _pct_fl _pct_w
-    for _pct_f in "${_pct_dir}/"*; do
-        [[ -f "$_pct_f" ]] || continue
-        while IFS= read -r _pct_line; do
-            if [[ "$_pct_line" == $'\x01'* ]]; then
-                read -r _pct_p _pct_fl _pct_w <<< "${_pct_line#$'\x01'}"
-                # shellcheck disable=SC2031  # main-shell scope; the _parallel_check_tools taint is contained
-                ((_verify_pass += _pct_p)) || true
-                # shellcheck disable=SC2031
-                ((_verify_fail += _pct_fl)) || true
-                # shellcheck disable=SC2031
-                ((_verify_warn += _pct_w)) || true
-            else
-                printf '%s\n' "$_pct_line"
-                # shellcheck disable=SC2031  # LOG_FILE is main-shell here
-                printf '%s\n' "$_pct_line" >> "$LOG_FILE" 2>/dev/null || true
-            fi
-        done < "$_pct_f"
-    done
+    _pct_replay "$_pct_dir"
 
     rm -rf -- "$_pct_dir"
     _PARALLEL_TMPDIR=""
 }
 
-usage() {
+_usage_options() {
     cat <<EOF
 ${SCRIPT_NAME} v${SCRIPT_VERSION}
 Crostini post-install bootstrap for Lenovo Duet 5 Chromebook (ARM64)
@@ -631,10 +680,17 @@ OPTIONS:
     --verify       Run only steps 11-13 (verification and summary)
     --help         Show this help message
     --version      Show version
-    --reset        Clear checkpoint and start from step 1 (prompts; add --force to skip)
+    --reset        Clear the checkpoint and lock, then exit; the next run starts
+                   from step 1 (prompts; add --force to skip)
     --force        With --reset: skip confirmation (required when stdin is not a tty)
     --             Stop processing options (remaining args ignored)
 
+EOF
+}
+
+# _usage_reference: steps, checkpoint, log and exit-code reference for --help
+_usage_reference() {
+    cat <<EOF
 STEPS PERFORMED:
      1  Preflight + ChromeOS integration (arch, bash ≥5.0, Crostini,
         Debian version, disk, GPU, network, root, sommelier, mic, USB,
@@ -649,8 +705,8 @@ STEPS PERFORMED:
      5  GPU + graphics stack (Mesa, Virgl, Wayland, X11, Vulkan)
      6  Audio stack (PipeWire, ALSA, GStreamer codecs, pavucontrol,
         PipeWire gaming tuning, WirePlumber ALSA tuning)
-     7  Display scaling and HiDPI (sommelier, Super key passthrough,
-        GTK 2/3/4, Qt platform themes, Xft DPI 96, fontconfig, cursor)
+     7  Display scaling and HiDPI (GTK 2/3/4, Qt platform themes,
+        Xft DPI 96, fontconfig, cursor)
      8  GUI essentials (xterm, session support, fonts, icons)
      9  Container resource tuning (locale, journald volatile, timer
         cleanup, env, XDG, paths)
@@ -673,12 +729,19 @@ LOG:
 EXIT CODES:
     0    Success (all steps completed; verification passed if run)
     1    Failure (verification failures or fatal error during a step)
-    2    No verification checks executed (e.g. --from-step=13 on a fresh run)
+    2    Usage error (unknown option, malformed --from-step, --reset without
+         --force when stdin is not a terminal)
+    3    No verification checks executed (e.g. --from-step=13 on a fresh run)
     129  Interrupted by SIGHUP  (128 + 1)
     130  Interrupted by SIGINT  (128 + 2, Ctrl-C)
     131  Interrupted by SIGQUIT (128 + 3)
     143  Interrupted by SIGTERM (128 + 15)
 EOF
+}
+
+usage() {
+    _usage_options
+    _usage_reference
     exit 0
 }
 
@@ -696,7 +759,7 @@ for _arg in "$@"; do
         --reset)   _pre_reset=true ;;
         # Known long options — listed so unknown -* falls through to catch-all. Main parser handles them.
         --interactive|--upgrade-trixie|--from-step=*|--from-step|--verify|--force) ;;
-        -*)        printf 'ERROR: unknown option: %s. Use --help for usage.\n' "$_arg" >&2; exit 1 ;;
+        -*)        printf 'ERROR: unknown option: %s. Use --help for usage.\n' "$_arg" >&2; exit 2 ;;
         *)         ;;  # bare-word args: let main parser report
     esac
 done
@@ -720,15 +783,15 @@ for arg in "$@"; do
         --upgrade-trixie) UPGRADE_TRIXIE=true ;;
         --from-step=*)
             if [[ -n "$_DEFERRED_CHECKPOINT" ]]; then
-                die "Cannot specify --from-step more than once, or combine with --verify"
+                die_usage "Cannot specify --from-step more than once, or combine with --verify"
             fi
             _from="${arg#*=}"
             if [[ -z "$_from" ]]; then
-                die "--from-step=N requires a positive integer 1-13 (got empty value)"
+                die_usage "--from-step=N requires a positive integer 1-13 (got empty value)"
             elif [[ ! "$_from" =~ ^[0-9]+$ ]]; then
-                die "--from-step=N requires a positive integer 1-13 (got non-numeric '${_from}')"
+                die_usage "--from-step=N requires a positive integer 1-13 (got non-numeric '${_from}')"
             elif [[ "$((10#$_from))" -lt 1 ]] || [[ "$((10#$_from))" -gt 13 ]]; then
-                die "--from-step=N requires a positive integer 1-13 (got out-of-range '${_from}')"
+                die_usage "--from-step=N requires a positive integer 1-13 (got out-of-range '${_from}')"
             fi
             # Defer checkpoint write until after lock acquisition (avoids race)
             _DEFERRED_CHECKPOINT="$((10#$_from - 1))"
@@ -737,7 +800,7 @@ for arg in "$@"; do
             ;;
         --verify)
             if [[ -n "$_DEFERRED_CHECKPOINT" ]]; then
-                die "Cannot specify --verify more than once, or combine with --from-step"
+                die_usage "Cannot specify --verify more than once, or combine with --from-step"
             fi
             # Defer checkpoint write until after lock acquisition (avoids race)
             _DEFERRED_CHECKPOINT="10"
@@ -760,28 +823,27 @@ for arg in "$@"; do
                 fi
                 unset _rpid
             fi
-            # Confirm before destroying checkpoint + log unless --force or non-interactive without tty
+            # Confirm before destroying the lock and checkpoint; without a tty only --force proceeds
             if ! $_reset_force; then
                 if [[ -t 0 ]]; then
                     printf '%s\n' "About to delete:"
                     [[ -d "$LOCK_FILE" ]] && printf '  %s\n' "$LOCK_FILE"
                     [[ -f "$STEP_FILE" ]] && printf '  %s\n' "$STEP_FILE"
-                    [[ -f "$LOG_FILE"  ]] && printf '  %s\n' "$LOG_FILE"
                     printf 'Proceed? [y/N] '
                     read -r _ans
                     [[ "$_ans" =~ ^[Yy]$ ]] || { echo "Aborted."; exit 0; }
                     unset _ans
                 else
-                    die "--reset is destructive; pass --force to confirm in non-interactive mode"
+                    die_usage "--reset is destructive; pass --force to confirm in non-interactive mode"
                 fi
             fi
             unset _reset_force
-            # User confirmed (or --force) — remove stale lock dir, then checkpoint+log
+            # User confirmed (or --force) — remove stale lock dir, then checkpoint
             if [[ -d "$LOCK_FILE" ]]; then
                 find "$LOCK_FILE" -maxdepth 1 -type f -delete 2>/dev/null || true
                 rmdir "$LOCK_FILE" 2>/dev/null || die "Cannot remove lock dir ${LOCK_FILE} — remove manually"
             fi
-            rm -f -- "$STEP_FILE"; rm -f -- "$LOG_FILE" 2>/dev/null; echo "Checkpoint and lock cleared."; exit 0
+            rm -f -- "$STEP_FILE"; echo "Checkpoint and lock cleared."; exit 0
             ;;
         --force)
             # Only meaningful with --reset; warn on standalone so `--forced` typo does not silently do nothing.
@@ -793,11 +855,21 @@ for arg in "$@"; do
             ;;
         --)        break ;;
         --from-step)
-            die "--from-step requires =N syntax, e.g. --from-step=5" ;;
-        -*)        die "Unknown option: $arg. Use --help for usage." ;;
-        *)         die "Unknown argument: $arg. Use --help for usage." ;;
+            die_usage "--from-step requires =N syntax, e.g. --from-step=5" ;;
+        *)         die_usage "Unknown argument: $arg. Use --help for usage." ;;
     esac
 done
+
+# Hard gates on every invocation; --from-step, --verify and resumed runs skip step 1
+if [[ "$EUID" -eq 0 ]]; then
+    die "Do not run this script as root. Run as your normal user (sudo is used internally where needed)."
+fi
+if [[ "$(uname -m)" != "$EXPECTED_ARCH" ]]; then
+    die "Expected architecture ${EXPECTED_ARCH}, got $(uname -m). This script is for the Duet 5 (ARM64) only."
+fi
+if [[ "${BASH_VERSINFO[0]}" -lt 5 ]]; then
+    die "Requires bash 5.0+ (got ${BASH_VERSION:-unknown}). Crostini ships bash 5.x by default."
+fi
 
 # Acquire exclusive lock (PID-based stale detection for crash recovery)
 if ! mkdir "$LOCK_FILE" 2>/dev/null; then
@@ -904,7 +976,7 @@ MESA_DISK_CACHE_DATABASE=1
 # Reduce database partition count from default 50 — less overhead on 4 GB RAM / eMMC
 MESA_DISK_CACHE_DATABASE_NUM_PARTS=4
 
-# mesa_glthread omitted — virgl serializes GL through virtio-gpu; glthread just adds overhead.
+# mesa_glthread omitted globally (crashes Firefox on X11/EGL with virgl); run-game enables it per game.
 EOF
 }
 
@@ -996,17 +1068,12 @@ fi
 if should_run_step 1; then
     step_banner 1 "Preflight + ChromeOS integration (arch, bash ≥5.0, Crostini, Debian version, disk, GPU, network, root, sommelier, mic, USB, folders, ports, disk-resize; --interactive)"
 
-    # 1a. Architecture
+    # 1a. Architecture (gated before the lock on every invocation)
     CURRENT_ARCH="$(uname -m)"
-    if [[ "$CURRENT_ARCH" != "$EXPECTED_ARCH" ]]; then
-        die "Expected architecture ${EXPECTED_ARCH}, got ${CURRENT_ARCH}. This script is for the Duet 5 (ARM64) only."
-    fi
     log "Architecture: ${CURRENT_ARCH} ✓"
 
-    # 1b. Bash version (mapfile, PIPESTATUS, local -a require bash 4+; 5.0 for consistency)
-    if [[ "${BASH_VERSINFO[0]}" -lt 5 ]]; then
-        die "Requires bash 5.0+ (got ${BASH_VERSION:-unknown}). Crostini ships bash 5.x by default."
-    fi
+    # 1b. Bash version (gated before the lock; mapfile, PIPESTATUS, local -a need bash 4+)
+    log "bash ${BASH_VERSION} ✓"
 
     # 1c. Crostini container detection
     if [[ -f /dev/.cros_milestone ]]; then
@@ -1034,7 +1101,7 @@ if should_run_step 1; then
     fi
 
     # 1e. Disk space check (need at least 2 GB free) — cached for reuse in 1o
-    AVAIL_KB="$(df --output=avail / 2>/dev/null | tail -1 | tr -d ' ')" || true
+    AVAIL_KB="$(df --output=avail / 2>/dev/null | tail -n 1 | tr -d ' ')" || true
     if [[ ! "$AVAIL_KB" =~ ^[0-9]+$ ]]; then
         die "Cannot determine available disk space (df returned '${AVAIL_KB:-empty}')"
     fi
@@ -1062,10 +1129,7 @@ if should_run_step 1; then
         warn "Cannot reach deb.debian.org. Some steps may fail without network."
     fi
 
-    # 1h. Not running as root
-    if [[ "$EUID" -eq 0 ]]; then
-        die "Do not run this script as root. Run as your normal user (sudo is used internally where needed)."
-    fi
+    # 1h. Not running as root (gated before the lock)
     log "Running as user: ${USER:-$(id -un)} ✓"
 
     # 1i. Sommelier (Wayland bridge)
@@ -1218,6 +1282,8 @@ EOF
     # Disable man-db auto-update trigger (30-60 s on ARM64 per apt install)
     if command -v debconf-communicate &>/dev/null; then
         if echo "set man-db/auto-update false" | sudo debconf-communicate &>/dev/null; then
+            # The trigger reads only this flag file; man-db syncs it from debconf on configure alone
+            sudo rm -f /var/lib/man-db/auto-update || true
             log "man-db auto-update disabled (run 'sudo mandb' manually when needed)"
         else
             warn "man-db auto-update disable failed — non-fatal"
@@ -1380,15 +1446,17 @@ EOF
     # No --purge — conffiles may be needed by Crostini packages at next boot
     run sudo DEBIAN_FRONTEND=noninteractive apt-get autoremove -y || warn "apt autoremove had issues"
 
-    # 2c. Verify upgrade landed on Trixie
-    _post_codename="$(_read_os_release VERSION_CODENAME)"
-    if [[ "$_post_codename" == "trixie" ]]; then
-        log "Trixie upgrade verified: $(_read_os_release PRETTY_NAME 'Debian 13')"
-    elif [[ -n "$_post_codename" ]]; then
-        warn "Expected trixie after upgrade, got ${_post_codename} — partial upgrade?"
-        warn "Re-run the script or manually: sudo apt update && sudo apt full-upgrade"
+    # 2c. Verify upgrade landed on Trixie — only when this run rewrote the sources
+    if $_did_trixie_rewrite; then
+        _post_codename="$(_read_os_release VERSION_CODENAME)"
+        if [[ "$_post_codename" == "trixie" ]]; then
+            log "Trixie upgrade verified: $(_read_os_release PRETTY_NAME 'Debian 13')"
+        elif [[ -n "$_post_codename" ]]; then
+            warn "Expected trixie after upgrade, got ${_post_codename} — partial upgrade?"
+            warn "Re-run the script or manually: sudo apt update && sudo apt full-upgrade"
+        fi
+        unset _post_codename
     fi
-    unset _post_codename
 
     # 2d. /tmp tmpfs cap — trixie mounts /tmp as tmpfs; cap at 512M to protect 4 GB of RAM
     if $IS_BOOKWORM; then
@@ -1505,13 +1573,6 @@ if should_run_step 3; then
 
     install_pkgs_best_effort "${CORE_PKGS[@]}" || warn "Some core CLI packages unavailable — non-fatal"
 
-    # `host` command: bookworm ships bind9-host; trixie splits it into bind9-dnsutils.
-    if $IS_BOOKWORM; then
-        install_pkgs_best_effort bind9-host || warn "bind9-host install failed — host(1) unavailable"
-    else
-        install_pkgs_best_effort bind9-dnsutils || warn "bind9-dnsutils install failed — host(1) unavailable"
-    fi
-
     # 7z source differs by codename: bookworm ships p7zip-full, trixie ships 7zip 24.x
     if $IS_BOOKWORM; then
         install_pkgs_best_effort p7zip-full || warn "p7zip-full install failed — 7z command may be unavailable"
@@ -1547,13 +1608,16 @@ if should_run_step 3; then
         # bookworm: no box64/dosbox-x; use vanilla dosbox in the prefer regex
         _EOOM_PREFER="retroarch|box64|wine|dosbox-x|scummvm"
         $IS_BOOKWORM && _EOOM_PREFER="retroarch|wine|dosbox|scummvm"
+        # --sort-by-rss arrived in earlyoom 1.8; bookworm's 1.7 exits 13 on it
+        _EOOM_SORT=" --sort-by-rss"
+        $IS_BOOKWORM && _EOOM_SORT=""
         # marker check is self-healing — apt upgrade loss or version bump both trigger re-write
         if [[ ! -f "$_EARLYOOM_CONF" ]] || ! grep -Fq "ry-crostini:${SCRIPT_VERSION}" "$_EARLYOOM_CONF"; then
             # Direct interpolation — sed corrupted the value because _EOOM_PREFER contains the sed delimiter '|'.
             printf '%s\n' \
                 "# earlyoom config — managed by ry-crostini.sh" \
                 "# ry-crostini:${SCRIPT_VERSION}" \
-                "EARLYOOM_ARGS=\"-m 10 -s 100 -r 3600 --prefer (${_EOOM_PREFER}) --avoid (^|/)(init|systemd|dbus-daemon|garcon|sommelier)\$ --sort-by-rss\"" \
+                "EARLYOOM_ARGS=\"-m 10 -s 100 -r 3600 --prefer (${_EOOM_PREFER}) --avoid (^|/)(init|systemd|dbus-daemon|garcon|sommelier)\$${_EOOM_SORT}\"" \
                 | write_file_sudo "$_EARLYOOM_CONF"
             # Fail loudly if the --prefer regex did not survive the write (delimiter corruption)
             if ! grep -Eq '^EARLYOOM_ARGS=.*--prefer \([^)]*\|[^)]*\)' "$_EARLYOOM_CONF"; then
@@ -1563,7 +1627,7 @@ if should_run_step 3; then
         run sudo systemctl enable --now earlyoom.service \
             || warn "earlyoom enable failed"
         log "earlyoom installed and enabled"
-        unset _EARLYOOM_CONF _EOOM_PREFER
+        unset _EARLYOOM_CONF _EOOM_PREFER _EOOM_SORT
     else
         warn "earlyoom install failed — OOM protection unavailable"
     fi
@@ -1818,25 +1882,11 @@ WPEOF
 fi
 # Step 7: Display scaling and HiDPI
 if should_run_step 7; then
-    step_banner 7 "Display scaling and HiDPI (sommelier, Super key passthrough, GTK 2/3/4, Qt platform themes, Xft DPI 96, fontconfig, cursor)"
+    step_banner 7 "Display scaling and HiDPI (GTK 2/3/4, Qt platform themes, Xft DPI 96, fontconfig, cursor)"
 
-    # 13.3in FHD OLED — configure sommelier, GTK 2/3/4, Qt, Xft, fontconfig, cursor
+    # 13.3in FHD OLED — configure GTK 2/3/4, Qt, Xft, fontconfig, cursor; Crostini's sommelier units set their own scale
 
-    # 7a. Sommelier environment (controls Linux app scaling)
-    SOMMELIER_ENV="${HOME}/.config/environment.d/sommelier.conf"
-    if [[ ! -f "$SOMMELIER_ENV" ]] || ! grep -Fq "ry-crostini:${SCRIPT_VERSION}" "$SOMMELIER_ENV" 2>/dev/null; then
-        sed "s/@@VERSION@@/${SCRIPT_VERSION}/" <<'SOMMEOF' | write_file "$SOMMELIER_ENV"
-# Sommelier display scaling — ry-crostini:@@VERSION@@. SOMMELIER_SCALE=1.0 native; 0.5 = 2x magnify for 4K.
-SOMMELIER_SCALE=1.0
-
-# Super key passthrough — required for ChromeOS launcher key to reach Linux apps (wayland only).
-SOMMELIER_ACCELERATORS=Super_L
-SOMMEOF
-    else
-        log "Sommelier env up-to-date — skipping"
-    fi
-
-    # 7b. GTK 3 settings
+    # 7a. GTK 3 settings
     GTK3_SETTINGS="${HOME}/.config/gtk-3.0/settings.ini"
     if [[ ! -f "$GTK3_SETTINGS" ]] || ! grep -Fq "ry-crostini:${SCRIPT_VERSION}" "$GTK3_SETTINGS" 2>/dev/null; then
         _gtk_settings_content | sed "s/@@VERSION@@/${SCRIPT_VERSION}/" | write_file "$GTK3_SETTINGS"
@@ -1844,7 +1894,7 @@ SOMMEOF
         log "GTK 3 settings.ini up-to-date — skipping"
     fi
 
-    # 7c. GTK 4 settings
+    # 7b. GTK 4 settings
     GTK4_SETTINGS="${HOME}/.config/gtk-4.0/settings.ini"
     if [[ ! -f "$GTK4_SETTINGS" ]] || ! grep -Fq "ry-crostini:${SCRIPT_VERSION}" "$GTK4_SETTINGS" 2>/dev/null; then
         _gtk_settings_content | sed "s/@@VERSION@@/${SCRIPT_VERSION}/" | write_file "$GTK4_SETTINGS"
@@ -1852,7 +1902,7 @@ SOMMEOF
         log "GTK 4 settings.ini up-to-date — skipping"
     fi
 
-    # 7d. GTK 2 settings (legacy apps)
+    # 7c. GTK 2 settings (legacy apps)
     GTK2_RC="${HOME}/.gtkrc-2.0"
     if [[ ! -f "$GTK2_RC" ]] || ! grep -Fq "ry-crostini:${SCRIPT_VERSION}" "$GTK2_RC" 2>/dev/null; then
         sed "s/@@VERSION@@/${SCRIPT_VERSION}/" <<'GTK2EOF' | write_file "$GTK2_RC"
@@ -1871,7 +1921,7 @@ GTK2EOF
         log ".gtkrc-2.0 up-to-date — skipping"
     fi
 
-    # 7e. Qt scaling and theming
+    # 7d. Qt scaling and theming
     QT_ENV="${HOME}/.config/environment.d/qt.conf"
     if [[ ! -f "$QT_ENV" ]] || ! grep -Fq "ry-crostini:${SCRIPT_VERSION}" "$QT_ENV" 2>/dev/null; then
         sed "s/@@VERSION@@/${SCRIPT_VERSION}/" <<'QTEOF' | write_file "$QT_ENV"
@@ -1888,7 +1938,7 @@ QTEOF
     install_pkgs_best_effort qt5-gtk-platformtheme adwaita-qt adwaita-qt6 qt6-gtk-platformtheme || \
         warn "Some Qt theme packages not available — Qt apps may not fully follow dark theme"
 
-    # 7f. Xft / Xresources (for pure X11 apps)
+    # 7e. Xft / Xresources (for pure X11 apps)
     XRESOURCES="${HOME}/.Xresources"
     if [[ ! -f "$XRESOURCES" ]] || ! grep -Fq "ry-crostini:${SCRIPT_VERSION}" "$XRESOURCES" 2>/dev/null; then
         sed "s/@@VERSION@@/${SCRIPT_VERSION}/" <<'XRESEOF' | write_file "$XRESOURCES"
@@ -1921,7 +1971,7 @@ XRESEOF
         log "Skipping xrdb merge — no DISPLAY (will apply on next terminal session)"
     fi
 
-    # 7g. Fontconfig — grayscale AA for OLED; Noto defaults; monospace alias to Fira Code.
+    # 7f. Fontconfig — grayscale AA for OLED; Noto defaults; monospace alias to Fira Code.
     install_pkgs_best_effort fonts-noto fonts-firacode \
         || warn "Pre-fontconfig font install incomplete — fc-cache will rebuild again after step 8"
     FC_LOCAL="${HOME}/.config/fontconfig/fonts.conf"
@@ -1968,7 +2018,7 @@ FCEOF
         fi
     fi
 
-    # 7h. Cursor theme (ensure consistency across toolkits)
+    # 7g. Cursor theme (ensure consistency across toolkits)
     CURSOR_DIR="${HOME}/.icons/default"
     if [[ ! -f "${CURSOR_DIR}/index.theme" ]] || ! grep -Fq "ry-crostini:${SCRIPT_VERSION}" "${CURSOR_DIR}/index.theme" 2>/dev/null; then
         sed "s/@@VERSION@@/${SCRIPT_VERSION}/" <<'CURSEOF' | write_file "${CURSOR_DIR}/index.theme"
@@ -1980,7 +2030,7 @@ CURSEOF
         log "Cursor theme up-to-date — skipping"
     fi
 
-    unset SOMMELIER_ENV GTK3_SETTINGS GTK4_SETTINGS GTK2_RC QT_ENV XRESOURCES FC_LOCAL CURSOR_DIR
+    unset GTK3_SETTINGS GTK4_SETTINGS GTK2_RC QT_ENV XRESOURCES FC_LOCAL CURSOR_DIR
     set_checkpoint 7
     log "Step 7 complete."
 fi
@@ -2012,11 +2062,6 @@ if should_run_step 8; then
     )
 
     install_pkgs_best_effort "${GUI_PKGS[@]}" || warn "Some GUI packages unavailable — non-fatal"
-
-    # bookworm: adwaita-icon-theme 43-1 does NOT include the full set; add separate package.
-    if $IS_BOOKWORM; then
-        install_pkgs_best_effort adwaita-icon-theme-full || warn "adwaita-icon-theme-full unavailable on bookworm"
-    fi
 
     # gnome-disk-utility — heavy GNOME deps but useful for disk management
     install_pkgs_best_effort gnome-disk-utility \
@@ -2079,7 +2124,7 @@ ForwardToSyslog=no
 MaxLevelStore=warning
 # No compression — small volatile journal, save CPU on Cortex-A55 efficiency cores
 Compress=no
-# Audit subsystem unreachable in unprivileged Crostini LXC; skip the kernel call
+# Ask the kernel to turn auditing off at start; unprivileged Crostini LXC may refuse, harmlessly
 Audit=no
 JDEOF
         run sudo systemctl restart systemd-journald \
@@ -2114,7 +2159,7 @@ _ry_crostini_path_prepend() {
 # Local bin (user scripts)
 [ -d "$HOME/.local/bin" ] && _ry_crostini_path_prepend "$HOME/.local/bin"
 
-# Parallel make — cap at 4 big cores (run-game affinity). Protects 4 GB RAM. -l prevents thrashing.
+# Parallel make — cap at 4 jobs (2 A76 + 6 A55 cores) to protect 4 GB RAM; -l prevents thrashing.
 _ry_nproc="$(nproc 2>/dev/null || echo 2)"
 [ "${_ry_nproc:-2}" -gt 4 ] && _ry_nproc=4
 export MAKEFLAGS="-j${_ry_nproc:-2} -l${_ry_nproc:-2}.0"
@@ -2190,8 +2235,8 @@ if should_run_step 10; then
         sed "s/@@VERSION@@/${SCRIPT_VERSION}/" <<'RACFG' | write_file "$_RA_CFG"
 # RetroArch Crostini config — managed by ry-crostini.sh — ry-crostini:@@VERSION@@. Re-written on version bump.
 
-# Video: glcore on virgl's GL 4.3 core; enables slang shaders. video_threaded off (breaks frame_delay_auto).
-video_driver = "glcore"
+# Video: gl — Debian's arm64 RetroArch is GLES-only (no glcore), so GLSL shaders. video_threaded off (breaks frame_delay_auto).
+video_driver = "gl"
 video_threaded = "false"
 video_vsync = "true"
 video_frame_delay_auto = "true"
@@ -2214,10 +2259,10 @@ video_max_swapchain_images = "2"
 # Memory: disable rewind (~20 MB/min on 4 GB). Preemptive Frames: 8/16-bit only. Uses run_ahead_frames.
 rewind_enable = "false"
 run_ahead_enabled = "false"
-preempt_enable = "false"
+preemptive_frames_enable = "false"
 
 # Misc
-savestate_compression = "true"
+savestate_file_compression = "true"
 menu_driver = "rgui"
 
 # Prevent accidental overwrite of these tuned defaults when exiting via menu (upstream default is true)
@@ -2296,7 +2341,7 @@ DBXCFG
     _dbx_bin=dosbox-x
     $IS_BOOKWORM && _dbx_bin=dosbox
     if command -v "$_dbx_bin" &>/dev/null; then
-        _dosbox_ver="$(timeout 5 "$_dbx_bin" --version 2>/dev/null | head -1 || true)"
+        _dosbox_ver="$(timeout 5 "$_dbx_bin" --version 2>/dev/null | head -n 1 || true)"
         log "${_dbx_bin}: ${_dosbox_ver:-installed} ✓"
         unset _dosbox_ver
     else
@@ -2304,14 +2349,14 @@ DBXCFG
     fi
     unset _dbx_bin
     if command -v scummvm &>/dev/null; then
-        _scummvm_ver="$(timeout 5 scummvm --version 2>/dev/null | head -1 || true)"
+        _scummvm_ver="$(timeout 5 scummvm --version 2>/dev/null | head -n 1 || true)"
         log "scummvm: ${_scummvm_ver:-installed} ✓"
         unset _scummvm_ver
     else
         warn "scummvm not found"
     fi
     if command -v innoextract &>/dev/null; then
-        _innoextract_ver="$(timeout 5 innoextract --version 2>/dev/null | head -1 || true)"
+        _innoextract_ver="$(timeout 5 innoextract --version 2>/dev/null | head -n 1 || true)"
         log "innoextract: ${_innoextract_ver:-installed} ✓"
         unset _innoextract_ver
     else
@@ -2323,7 +2368,7 @@ DBXCFG
         warn "RetroArch not found"
     fi
 
-    log "For advanced gaming (box64/Wine/GOG/cloud): see README.md § Gaming"
+    log "For advanced gaming (box64/Wine/GOG/cloud): see README.md § Gaming Reference"
 
     # box64 is trixie-only (not in bookworm repos); run-x86 falls back to qemu-user there
     if $IS_BOOKWORM; then
@@ -2353,27 +2398,7 @@ DBXCFG
     elif [[ ! -f "$_BOX64_RC" ]] || ! grep -Fq "ry-crostini:${SCRIPT_VERSION}" "$_BOX64_RC" 2>/dev/null; then
         sed "s/@@VERSION@@/${SCRIPT_VERSION}/" <<'RCEOF' | write_file "$_BOX64_RC"
 # box64 config — ry-crostini:@@VERSION@@. Manual edits below are overwritten on upgrade. See ptitSeb/box64 USAGE.md.
-
-[default]
-# Suppress verbose output
-BOX64_LOG=0
-# CALL/RET optimization — safe speedup on SC7180P
-BOX64_DYNAREC_CALLRET=1
-# Purge stale dynarec blocks — reclaims RAM on 4 GB device
-BOX64_DYNAREC_PURGE=1
-# DynaRec disk cache — 0=off, 1=generate+use, 2=use existing. Requires box64 ≥v0.3.8. Default 1.
-BOX64_DYNACACHE=1
-# Forward gap 512 (upstream default 128) — bigger blocks; only 0/128/256/512/1024 are valid.
-BOX64_DYNAREC_FORWARD=512
-# Map x86 PAUSE→ARM YIELD — better spinlock behavior, lower power on battery
-BOX64_DYNAREC_PAUSE=1
-# LSE atomics — A76 native. Default 0: unaligned LOCK from x86 can SIGBUS with =1. Enable per-game.
-BOX64_DYNAREC_ALIGNED_ATOMICS=0
-# Faster SMC handling. =1 can cause unexpected crashes (upstream USAGE.md). Enable per-game only.
-BOX64_DYNAREC_DIRTY=0
-# Expose every CPU core (upstream default) — no core limit for emulated x86 programs
-BOX64_MAXCPU=0
-# BOX64_DYNAREC_SAFEFLAGS=0  # per-game only
+# box64 0.3.4 applies a section only to the program it names; run-x86 exports the global DynaRec defaults.
 
 [wine]
 # 32-bit address space for Wine WoW64 mode
@@ -2382,10 +2407,9 @@ BOX64_MMAP32=1
 BOX64_DYNAREC_STRONGMEM=1
 # Larger dynarec blocks for Wine — improves throughput
 BOX64_DYNAREC_BIGBLOCK=3
-# Larger forward gap for Wine — bigger blocks for DLL-heavy code (default 512 in [default])
+# Larger forward gap for Wine — bigger blocks for DLL-heavy code (run-x86 exports 512)
 BOX64_DYNAREC_FORWARD=1024
 RCEOF
-        log "Wrote ${_BOX64_RC}"
     else
         log ".box64rc up-to-date — skipping"
     fi
@@ -2438,6 +2462,9 @@ arch="$(_detect_arch "$prog" 2>/dev/null)" || arch=""
 case "$arch" in
     x86_64)
         if command -v box64 &>/dev/null; then
+            # Global DynaRec defaults: no .box64rc section reaches every program in box64 0.3.4; caller values win
+            export BOX64_LOG="${BOX64_LOG:-0}" BOX64_DYNAREC_CALLRET="${BOX64_DYNAREC_CALLRET:-1}" \
+                BOX64_DYNAREC_FORWARD="${BOX64_DYNAREC_FORWARD:-512}" BOX64_DYNAREC_PAUSE="${BOX64_DYNAREC_PAUSE:-1}"
             exec box64 "$@"
         elif command -v qemu-x86_64 &>/dev/null; then
             exec qemu-x86_64 "$@"
@@ -2515,7 +2542,7 @@ case "$installer" in
     *.sh|*.SH)
         # makeself — extract GOG Linux .sh installers. --noexec extracts without running install.
         _ms_score=0
-        _ms_head="$(head -200 -- "$installer" 2>/dev/null)" || _ms_head=""
+        _ms_head="$(head -n 200 -- "$installer" 2>/dev/null)" || _ms_head=""
         [[ "$_ms_head" == *'MS_dd='* || "$_ms_head" == *'MS_dd_Progress='* ]] && ((_ms_score++)) || true
         [[ "$_ms_head" == *'label='* ]]     && ((_ms_score++)) || true
         [[ "$_ms_head" == *'filesizes='* ]] && ((_ms_score++)) || true
@@ -2530,8 +2557,8 @@ case "$installer" in
         unset _ms_score _ms_head
         printf 'Extracting GOG Linux installer: %s\n' "$installer"
         mkdir -p -- "$outdir"
-        # Validate installer — must be Inno Setup (.exe) or makeself (.sh); else exit 2 with descriptive error.
-        bash "$installer" --noexec --target="$outdir"
+        # Extract only: --noexec skips the installer's own setup script; makeself takes --target DIR
+        bash "$installer" --noexec --target "$outdir"
         printf 'Extracted to: %s/\n' "$outdir"
         # GOG Linux .sh contents: data/noarch/game/ contains game files
         if [[ -d "${outdir}/data/noarch/game" ]]; then
@@ -2572,13 +2599,13 @@ fi
 
 # Build command with optional affinity and priority
 _cmd=("$@")
-# Big-core part IDs: SC7180P 0x804, A76 0xd0b, A77 0xd0d, A78 0xd41, X1 0xd44, A710 0xd47, X2 0xd48, X3 0xd4e, X4 0xd81.
+# Big-core part IDs: SC7180P 0x804, A76 0xd0b, A77 0xd0d, A78 0xd41, X1 0xd44, A710 0xd47, X2 0xd48, A715 0xd4d, X3 0xd4e, A720 0xd81, X4 0xd82.
 _big_cores=""
 if [[ -d /sys/devices/system/cpu/cpu0 ]]; then
     _nparts="$(awk '/^CPU part/ {print $4}' /proc/cpuinfo 2>/dev/null | sort -u | wc -l)"
-    if [[ "${_nparts:-0}" -ge 2 ]] && grep -qE '^CPU part[[:space:]]*:[[:space:]]*0x(804|d0b|d0d|d41|d44|d47|d48|d4d|d4e|d80|d81)' /proc/cpuinfo 2>/dev/null; then
+    if [[ "${_nparts:-0}" -ge 2 ]] && grep -qE '^CPU part[[:space:]]*:[[:space:]]*0x(804|d0b|d0d|d41|d44|d47|d48|d4d|d4e|d81|d82)' /proc/cpuinfo 2>/dev/null; then
         # Collect core indices whose part matches any recognized big-core ID
-        _big_cores="$(awk '/^processor/{p=$3} /^CPU part.*0x(804|d0b|d0d|d41|d44|d47|d48|d4d|d4e|d80|d81)/{print p}' /proc/cpuinfo 2>/dev/null | paste -sd,)"
+        _big_cores="$(awk '/^processor/{p=$3} /^CPU part.*0x(804|d0b|d0d|d41|d44|d47|d48|d4d|d4e|d81|d82)/{print p}' /proc/cpuinfo 2>/dev/null | paste -sd,)"
         # Only pin if ≥2 distinct CPU parts AND at least one big-core part present. Else skip affinity.
         [[ "$_big_cores" =~ ^[0-9]+(,[0-9]+)*$ ]] || _big_cores=""
     fi
@@ -2586,8 +2613,8 @@ fi
 if [[ -n "$_big_cores" ]]; then
     _cmd=(taskset -c "$_big_cores" "${_cmd[@]}")
 fi
-# nice -n -5 needs CAP_SYS_NICE; ionice shares it, and -t ignores ionice failures ('none' scheduler).
-if nice -n -5 true 2>/dev/null; then
+# nice -n -5 needs CAP_SYS_NICE (GNU nice only warns without it, so probe the result); -t ignores ionice failures.
+if [[ "$(nice -n -5 nice 2>/dev/null)" -lt "$(nice)" ]]; then
     _cmd=(nice -n -5 ionice -c2 -n0 -t "${_cmd[@]}")
 fi
 # Cap glibc malloc arenas — default 8×cores = 64 on SC7180P; wastes RAM
@@ -2631,7 +2658,7 @@ if should_run_step 11; then
     if [[ -f /dev/.cros_milestone ]]; then
         logprintf '  ChromeOS:      milestone %s\n' "$(cat /dev/.cros_milestone)"
     fi
-    _disk_avail="$(df --output=avail / 2>/dev/null | tail -1 | tr -d ' ')" || true
+    _disk_avail="$(df --output=avail / 2>/dev/null | tail -n 1 | tr -d ' ')" || true
     if [[ "$_disk_avail" =~ ^[0-9]+$ ]]; then
         logprintf '  Disk free:     %s MB\n' "$((_disk_avail / 1024))"
     else
@@ -2657,7 +2684,7 @@ if should_run_step 11; then
                 # Validate key charset (POSIX env identifier) before handing to env(1).
                 _gl_key="${_gl_line%%=*}"
                 [[ "$_gl_key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
-                # Strip inline comments after value; expand ${HOME}/$HOME only
+                # Expand ${HOME} and $HOME only; gpu.conf carries no inline comments
                 _gl_line="${_gl_line//\$\{HOME\}/$HOME}"
                 _gl_line="${_gl_line//\$HOME/$HOME}"
                 _gl_env_args+=("$_gl_line")
@@ -3055,9 +3082,9 @@ if should_run_step 13; then
     logprintf '  GPU/Audio:   glxgears / vulkaninfo --summary / pactl info\n'
     logprintf '  Display:     xdpyinfo | grep resolution / fc-match sans-serif / fc-match monospace\n'
     if $IS_BOOKWORM; then
-        logprintf '  Gaming:      glxinfo | grep renderer / printenv MESA_NO_ERROR / pw-top / dosbox --version\n'
+        logprintf '  Gaming:      glxinfo | grep renderer / run-game printenv MESA_NO_ERROR / pw-top / dosbox --version\n'
     else
-        logprintf '  Gaming:      glxinfo | grep renderer / printenv MESA_NO_ERROR / pw-top / dosbox-x --version\n'
+        logprintf '  Gaming:      glxinfo | grep renderer / run-game printenv MESA_NO_ERROR / pw-top / dosbox-x --version\n'
     fi
     logprintf '\n'
 
@@ -3065,7 +3092,7 @@ if should_run_step 13; then
     logprintf '%bReminders:%b\n' "$YELLOW" "$RESET"
     logprintf '  • Manual .deb downloads: always get the arm64 variant\n'
     logprintf '  • If GPU not active: reboot entire Chromebook (not just container)\n'
-    logprintf '  • Gaming (box64/Wine/GOG/cloud): see README.md § Gaming\n'
+    logprintf '  • Gaming (box64/Wine/GOG/cloud): see README.md § Gaming Reference\n'
     logprintf '\n'
 
     # shellcheck disable=SC2031  # LOG_FILE is main-shell here
@@ -3182,7 +3209,7 @@ if should_run_step 13; then
 fi
 
 if $_no_checks_ran; then
-    exit 2
+    exit 3
 fi
 if [[ "$_had_failures" -gt 0 ]]; then
     exit 1

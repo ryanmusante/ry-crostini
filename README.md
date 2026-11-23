@@ -1,6 +1,6 @@
 # ry-crostini
 
-[![version](https://img.shields.io/badge/version-8.1.43-blue)](CHANGELOG.md)
+**Version 8.2.0** · [Changelog](CHANGELOG.md)
 
 Crostini post-install bootstrap for the **Lenovo IdeaPad Duet 5 Chromebook**
 (82QS0001US). Provisions a fresh Debian container into a fully configured
@@ -14,46 +14,9 @@ unmodified, and bookworm containers can opt into the legacy
 
 Built to replace 60+ ad-hoc `apt install` commands and a wiki page of
 post-install tweaks with a single idempotent script that survives partial
-runs, codename upgrades, and re-execution. Every configuration file is
-checkpointed, every package install is best-effort, every destructive action
-is reversible.
-
-[changelog](CHANGELOG.md)
-
-## Table of Contents
-
-1. [Quick Start](#quick-start)
-2. [Hardware](#hardware)
-3. [Prerequisites](#prerequisites)
-4. [Usage](#usage)
-    - [Logs](#logs)
-5. [Installation Steps](#installation-steps)
-6. [Generated Files](#generated-files)
-7. [Trixie Upgrade (optional)](#trixie-upgrade-optional)
-8. [Design](#design)
-    - [Safety and Reliability](#safety-and-reliability)
-    - [User Experience](#user-experience)
-9. [Known Limitations](#known-limitations)
-10. [Troubleshooting](#troubleshooting)
-    - [GPU not active after install](#gpu-not-active-after-install)
-    - [Trixie upgrade hard-stop](#trixie-upgrade-hard-stop)
-    - [Lock held / "another instance is running"](#lock-held--another-instance-is-running)
-    - [Audio: no devices](#audio-no-devices)
-    - [WirePlumber JSON config silently ignored on bookworm](#wireplumber-json-config-silently-ignored-on-bookworm)
-    - [Sommelier not running](#sommelier-not-running)
-    - [earlyoom killing the wrong process](#earlyoom-killing-the-wrong-process)
-11. [Uninstall / Rollback](#uninstall--rollback)
-12. [Gaming Reference](#gaming-reference)
-    - [Compatibility Tiers](#compatibility-tiers)
-    - [Native ARM64 Emulators](#native-arm64-emulators)
-    - [RetroArch Cores](#retroarch-cores)
-    - [RetroArch CRT Shaders](#retroarch-crt-shaders)
-    - [RetroArch Latency Reduction](#retroarch-latency-reduction)
-    - [x86 Translation](#x86-translation)
-    - [Game Launcher](#game-launcher)
-    - [GOG Games](#gog-games)
-    - [Cloud Gaming](#cloud-gaming)
-13. [License](#license)
+runs, codename upgrades, and re-execution. Every step is checkpointed, every
+package install is best-effort, and every file write is atomic; a version
+bump rewrites the managed files without keeping the old copy.
 
 ## Quick Start
 
@@ -124,7 +87,7 @@ bash ry-crostini.sh [OPTIONS]
 | `--interactive` | Prompt for ChromeOS toggles |
 | `--from-step=N` | Resume from step N (1–13; N=11 equivalent to `--verify`) |
 | `--verify` | Run only steps 11–13 (verification and summary) |
-| `--reset` | Clear checkpoint and lock file, restart from step 1 (prompts for confirmation) |
+| `--reset` | Clear the checkpoint and lock, then exit `0`; the next run starts from step 1 (prompts for confirmation) |
 | `--force` | With `--reset`: skip confirmation prompt (required when stdin is not a tty) |
 | `--help` | Display usage and step list |
 | `--version` | Display version |
@@ -134,7 +97,8 @@ bash ry-crostini.sh [OPTIONS]
 |-----------|---------|
 | `0` | Success — all steps completed, verification passed |
 | `1` | Verification failure or fatal error |
-| `2` | No verification checks executed (e.g. `--from-step=13` alone) |
+| `2` | Usage error — unknown option, malformed `--from-step`, `--reset` without `--force` off a terminal |
+| `3` | No verification checks executed (e.g. `--from-step=13` alone) |
 | `129` | Interrupted by SIGHUP (128 + 1) |
 | `130` | Interrupted by SIGINT (128 + 2, Ctrl-C) |
 | `131` | Interrupted by SIGQUIT (128 + 3) |
@@ -168,8 +132,8 @@ Thirteen ordered steps, each idempotent and checkpointed. Steps 1–10 install a
 | 4 | Build tools | Build essentials and development headers |
 | 5 | Graphics | Mesa, Virgl, Wayland, X11, Vulkan |
 | 6 | Audio | PipeWire, ALSA, GStreamer codecs, pavucontrol, PipeWire gaming tuning, WirePlumber ALSA tuning. On bookworm, `pipewire-audio` + `wireplumber` are refreshed from `bookworm-backports` (unpinned — whatever backports ships at install time) so the JSON `.conf` is honored. |
-| 7 | Display | Sommelier scaling, Super key passthrough, GTK 2/3/4, Qt platform themes, Xft DPI 96, fontconfig, cursor |
-| 8 | GUI | xterm, session support, fonts, icons, `adwaita-icon-theme-full` on bookworm |
+| 7 | Display | GTK 2/3/4, Qt platform themes, Xft DPI 96, fontconfig, cursor |
+| 8 | GUI | xterm, session support, fonts, icons |
 | 9 | Environment | Locale, journald volatile, timer cleanup, environment variables, XDG directories, PATH |
 | 10 | Gaming | DOSBox-X (trixie) or vanilla `dosbox` (bookworm), ScummVM, RetroArch, FluidSynth soundfont, innoextract/GOG, unrar/unar, `box64` + qemu-user (trixie) or qemu-user only (bookworm), gaming configs, `run-game` launcher |
 | 11 | Verify | Tools and configuration files |
@@ -195,7 +159,6 @@ Thirteen ordered steps, each idempotent and checkpointed. Steps 1–10 install a
 | Path | Step | Purpose |
 |------|------|---------|
 | `~/.config/environment.d/gpu.conf` | 5 | EGL, Mesa virgl override, shader cache, GTK dark theme, GSK_RENDERER |
-| `~/.config/environment.d/sommelier.conf` | 7 | Sommelier scaling, Super key passthrough |
 | `~/.config/environment.d/qt.conf` | 7 | Qt 5/6 platform theme |
 | `~/.config/pipewire/pipewire.conf.d/10-ry-crostini-gaming.conf` | 6 | PipeWire gaming quantum |
 | `~/.config/pipewire/pipewire-pulse.conf.d/10-ry-crostini-gaming.conf` | 6 | PipeWire pulse VM override |
@@ -206,10 +169,10 @@ Thirteen ordered steps, each idempotent and checkpointed. Steps 1–10 install a
 | `~/.Xresources` | 7 | Xft DPI 96 |
 | `~/.config/fontconfig/fonts.conf` | 7 | Font rendering (grayscale AA for OLED) |
 | `~/.icons/default/index.theme` | 7 | Adwaita cursor theme |
-| `~/.config/retroarch/retroarch.cfg` | 10 | glcore renderer, ALSA audio, 32 ms latency, refresh rate, frame delay, late input polling, pixel-perfect integer scaling, fast-forward cap, save-on-exit off |
+| `~/.config/retroarch/retroarch.cfg` | 10 | gl (GLES) renderer, ALSA audio, 32 ms latency, refresh rate, frame delay, late input polling, pixel-perfect integer scaling, fast-forward cap, save-on-exit off |
 | `~/.config/scummvm/scummvm.ini` | 10 | OpenGL, pixel-perfect scaling, FluidSynth, chorus off |
 | `~/.config/dosbox-x/dosbox-x.conf` | 10 | ARM64 dynarec, GPU rendering, 4:3 aspect, 48 kHz mixer, cycle tuning (trixie-only) |
-| `~/.box64rc` | 10 | SC7180P DynaRec + Wine tuning, FORWARD/PAUSE opts (trixie-only) |
+| `~/.box64rc` | 10 | Wine tuning in a `[wine]` section; `run-x86` exports the global DynaRec defaults (trixie-only) |
 | `~/.local/bin/run-x86` | 10 | x86/x86\_64 binary dispatcher (box64 / qemu) |
 | `~/.local/bin/gog-extract` | 10 | GOG installer extraction without Wine |
 | `~/.local/bin/run-game` | 10 | CPU affinity + priority launcher; per-game `MALLOC_ARENA_MAX=2`, `MESA_NO_ERROR=1`, `mesa_glthread=true` (unsafe globally on virgl) |
@@ -235,11 +198,11 @@ containers are unaffected; the flag is a no-op there.
 
 ### Safety and Reliability
 
-Nothing the script writes is destructive without a tmpfile-and-rename path, a backup, or a PID-gated lock. Re-runs and partial failures converge to the same final state.
+Every write goes through a tmpfile-and-rename path under a PID-gated lock; a version bump replaces the managed files without a backup, so copy hand edits first. Re-runs and partial failures converge to the same final state.
 
 | Property | Implementation |
 |----------|----------------|
-| Idempotent | Configuration files skip if already present; all 25 files with `ry-crostini:VERSION` markers (22 configs + 3 wrappers in `~/.local/bin/`) self-heal when SCRIPT_VERSION advances; marker comment syntax is file-format-appropriate (`//` for APT conf, `<!-- -->` for XML, `!` for Xresources, `#` for all others) |
+| Idempotent | Configuration files skip if already present; all 24 files with `ry-crostini:VERSION` markers (21 configs + 3 wrappers in `~/.local/bin/`) self-heal when SCRIPT_VERSION advances; marker comment syntax is file-format-appropriate (`//` for APT conf, `<!-- -->` for XML, `!` for Xresources, `#` for all others) |
 | Atomic writes | tmpfile + mv via `_write_file_impl`; modes 644 (config), 700 (executables in `~/.local/bin/`), 600 (log via `umask 077`) |
 | Concurrent-safe | PID-based `mkdir` lock with stale detection |
 | Checkpoint resume | Progress saved after each step to `~/.ry-crostini-checkpoint`; re-run continues from last completed step |
@@ -278,8 +241,8 @@ Grouped by severity: **blockers** that can't be worked around, **constraints** t
 | WirePlumber 0.5 format | WirePlumber 0.5+ uses JSON `.conf` files; Lua scripts in `~/.config/wireplumber/` are silently ignored. Trixie ships 0.5.8 natively; bookworm gets it via `bookworm-backports` (step 2). If backports refresh fails, stock 0.4.13 ignores the gaming JSON config and step 6 logs a WARN. |
 | Steam is x86-only | Translation layers (box64/box86) exist but are not viable on 4 GB RAM + virgl. Use cloud gaming via the ChromeOS browser. |
 | Flatpak not recommended for gaming | Triple sandbox overhead (ChromeOS → Termina VM → LXC → bubblewrap), Flatpak Mesa/Zink crashes, doubled RAM during install/update; all gaming targets available as native arm64 `.deb`. |
-| `BOX64_DYNAREC_ALIGNED_ATOMICS` | Disabled globally (`=0`) — value `1` causes SIGBUS for any LOCK-prefixed opcode on unaligned data, which x86 programs routinely emit. Enable per-game after testing via `~/.box64rc` `[gamename]` section: `BOX64_DYNAREC_ALIGNED_ATOMICS=1`. |
-| RetroArch PipeWire audio | Trixie ships RetroArch 1.20.0 whose PipeWire driver silently ignores `audio_latency` ([#17685](https://github.com/libretro/RetroArch/issues/17685)). Fixed in 1.21.0+. Default is `audio_driver = "alsa"` (routes through PipeWire ALSA compat layer with working latency control). Switch to `"pipewire"` after installing ≥ 1.21.0 from trixie-backports. |
+| `BOX64_DYNAREC_ALIGNED_ATOMICS` | Off (box64's default `0`) — value `1` causes SIGBUS for any LOCK-prefixed opcode on unaligned data, which x86 programs routinely emit. Enable per-game after testing via `~/.box64rc` `[gamename]` section: `BOX64_DYNAREC_ALIGNED_ATOMICS=1`. |
+| RetroArch PipeWire audio | Trixie ships RetroArch 1.20.0 whose PipeWire driver silently ignores `audio_latency` ([#17685](https://github.com/libretro/RetroArch/issues/17685)). Fixed in 1.21.0+. Default is `audio_driver = "alsa"` (routes through PipeWire ALSA compat layer with working latency control). Switch to `"pipewire"` only on a RetroArch ≥ 1.21.0 build; neither bookworm nor trixie, nor their backports, ships one. |
 
 **Informational.**
 
@@ -345,8 +308,9 @@ check `systemctl --user status sommelier@0`.
 ### earlyoom killing the wrong process
 
 A game or terminal disappears with `Killed` in dmesg. Default `--prefer`
-list is `retroarch|box64|wine|dosbox-x|scummvm` (vanilla `dosbox` on
-bookworm). To exclude additional processes, edit `--avoid` in
+list is `retroarch|box64|wine|dosbox-x|scummvm`; on bookworm, which ships
+neither box64 nor dosbox-x, it is `retroarch|wine|dosbox|scummvm`. To
+exclude additional processes, edit `--avoid` in
 `/etc/default/earlyoom` and `sudo systemctl restart earlyoom`. Re-validate
 with `bash ry-crostini.sh --verify`.
 
@@ -361,13 +325,18 @@ For reference, the script's footprint inside the container is:
 
 | What | Where |
 |------|-------|
-| User configs (16) | `~/.config/{environment.d,pipewire,wireplumber,gtk-3.0,gtk-4.0,fontconfig,retroarch,scummvm,dosbox-x}/`, `~/.gtkrc-2.0`, `~/.Xresources`, `~/.box64rc`, `~/.icons/default/index.theme` |
+| User configs (15) | `~/.config/{environment.d,pipewire,wireplumber,gtk-3.0,gtk-4.0,fontconfig,retroarch,scummvm,dosbox-x}/`, `~/.gtkrc-2.0`, `~/.Xresources`, `~/.box64rc`, `~/.icons/default/index.theme` |
 | User wrappers (3) | `~/.local/bin/{run-x86,gog-extract,run-game}` |
 | System configs (7) | `/etc/apt/apt.conf.d/90parallel`, `/etc/apt/sources.list.d/bookworm-backports.list`, `/etc/systemd/system/{tmp.mount.d/override.conf,ry-crostini-cros-pin.service}`, `/etc/default/earlyoom`, `/etc/profile.d/ry-crostini-env.sh`, `/etc/systemd/journald.conf.d/volatile.conf` |
 | Trixie backups | `/etc/apt/*.pre-trixie` (flattened from original locations) |
 | Masked timers | `apt-daily-upgrade`, `fstrim`, `e2scrub_all`, `man-db` |
 | APT holds | `cros-guest-tools` (trixie only) |
 | Runtime state | `~/.ry-crostini-checkpoint`, `~/.ry-crostini.lock/`, `~/ry-crostini-*.log` |
+| Symlinks | `/usr/local/bin/{fd,bat}` |
+| Edited system files | `/etc/locale.gen`; `/var/lib/man-db/auto-update` removed (debconf `man-db/auto-update` false) |
+| Group membership | `input` |
+| Enabled units | `earlyoom`, `ry-crostini-cros-pin`; user `pipewire`/`pipewire-pulse` sockets |
+| Masked user units | `pulseaudio.service`, `pulseaudio.socket` |
 
 See [Generated Files](#generated-files) for the full per-file inventory
 with step numbers and purposes.
@@ -422,7 +391,7 @@ Three natively-compiled emulators cover DOS, point-and-click adventures, and ret
 
 ### RetroArch CRT Shaders
 
-Virgl's GLES profile limits shader complexity. Tested slang shaders (CRT-Royale and Mega Bezel require desktop GPU resources — do not use):
+Virgl's GLES profile limits shader complexity, and Debian's arm64 RetroArch is a GLES build that loads GLSL presets (`shaders_glsl`), not slang. Lightweight CRT presets (CRT-Royale and Mega Bezel require desktop GPU resources — do not use):
 
 | Shader | Description | Overhead |
 |--------|-------------|----------|
@@ -433,14 +402,14 @@ Virgl's GLES profile limits shader complexity. Tested slang shaders (CRT-Royale 
 
 ### RetroArch Latency Reduction
 
-Two techniques for 8-bit and 16-bit cores only (Quick Menu → Overrides → Save Core Override). **Do not enable for PSX, N64, PSP, DS, or Dreamcast.**
+Two techniques for 8-bit and 16-bit cores only (Quick Menu → Overrides → Save Core Override). **Do not enable for PSX, N64, PSP, DS, or Dreamcast.** The step 10 `retroarch.cfg` sets `run_ahead_enabled` and `preemptive_frames_enable` to `"false"`; the values below belong in a core override.
 
 | Technique | Setting | Value | Note |
 |-----------|---------|-------|------|
 | Run-Ahead | `run_ahead_enabled` | `"true"` | Reruns core every frame |
 | Run-Ahead | `run_ahead_frames` | `"1"` | |
 | Run-Ahead | `run_ahead_secondary_instance` | `"false"` | Two-instance mode doubles RAM — never enable |
-| Preemptive Frames (1.15+) | `preempt_enable` | `"true"` | Lower overhead; reruns only on input change |
+| Preemptive Frames (1.15+) | `preemptive_frames_enable` | `"true"` | Lower overhead; reruns only on input change |
 | Preemptive Frames (1.15+) | `run_ahead_frames` | `"1"` | Requires deterministic frame state |
 
 ### x86 Translation
@@ -457,9 +426,10 @@ The `run-x86` wrapper auto-detects ELF architecture and dispatches:
 x86\_64 → box64 (preferred) → `qemu-x86_64`; i386 → `qemu-i386`; unrecognized
 ELF → descriptive error + exit 2. `run-x86 --help` prints usage and the dispatch order.
 
-**32-bit x86:** not installed by default. Use `box86` + armhf libs, or set
-`BOX64_BOX32=1` in `~/.box64rc` `[default]` for box64's experimental Box32
-mode (v0.3.2+, no armhf required). FEX-Emu is not warranted on 4 GB.
+**32-bit x86:** trixie's box64 0.3.4 is built with experimental Box32, so
+`box64 ./program` also starts i386 binaries; `run-x86` still sends them to
+`qemu-i386`. Bookworm has no box64: use `box86` + armhf libs. FEX-Emu is not
+warranted on 4 GB.
 
 **Transparent `./x86_program` execution:** binfmt_misc is blocked in
 unprivileged Crostini; requires a privileged container (`vmc container termina x86 --privileged true` from crosh). Privileged containers have reduced security
@@ -507,7 +477,7 @@ gog-extract gog_baldurs_gate_enhanced_edition.sh       # extracts to ./gog_baldu
 `unar` (step 10) handles standalone RAR4/RAR5 and multi-part archives.
 `unrar` (RARLAB, non-free) requires adding `non-free` to APT sources first:
 
-**deb822 format** (trixie default; bookworm after `apt modernize-sources`):
+**deb822 format** (trixie, including containers upgraded with `--upgrade-trixie`):
 
 ```bash
 sudo sed -i -E '/^Components:/ { /(^| )non-free( |$)/!s/$/ non-free/ }' \
@@ -515,7 +485,7 @@ sudo sed -i -E '/^Components:/ { /(^| )non-free( |$)/!s/$/ non-free/ }' \
 sudo apt update && sudo apt install unrar
 ```
 
-**Legacy `.list` format** (bookworm pre-modernize-sources; stock single-component only — edit by hand for `main contrib` etc.):
+**Legacy `.list` format** (bookworm; stock single-component only — edit by hand for `main contrib` etc.):
 
 ```bash
 sudo sed -i '/^deb / s/ main$/ main non-free/' /etc/apt/sources.list
