@@ -1,10 +1,89 @@
 Changes for ry-crostini
 =======================
 
-Newest first. Versioning is MAJOR.MINOR.PATCH.
+Newest first. Versioning is MAJOR.MINOR.PATCH. Line references below
+describe the version named in each entry.
 
-Note: line numbers in entries reflect the script at that version's commit;
-later edits shift them, so search by function or step name.
+9.0.1 - 2026-12-13
+------------------
+
+  - Tag saved progress with the script version, Debian codename and
+    resource option. Warn when resuming legacy numeric checkpoints.
+    Stop automatic resume on a tagged mismatch. Suppress completion
+    messages when a failed package request holds the checkpoint.
+  - Reject duplicate flags, incompatible interactive start steps and
+    nondefault XDG configuration paths for setup and full verification.
+  - Protect package holds during direct installs. Retain the in-suite
+    update in step 2. Force safe unpack I/O, check for more unsafe APT
+    options and stop retries if dependency checks fail.
+  - Read multiarch package status one row at a time. Keep existing
+    PulseAudio server settings. Report leftover audio rules, explicitly
+    unaccelerated GL contexts and versioned DOSBox-X settings.
+  - Finish rendering templates before writing them. Recognize managed
+    notices only in leading comments. Keep game settings created during
+    setup and respect alternate RetroArch, ScummVM and DOSBox-X files.
+  - Try /usr/games for unresolved bare commands. Reject an incomplete
+    Windows output scan, linked Windows files and ZIP length mismatches.
+    Fail verification for changed current-version launchers and linked
+    launcher directories.
+  - Expand tests for interrupted runs, repeat installation, dependency
+    health, configuration migration, archive integrity and diagnostics.
+    Document the changes and how to migrate a 9.0.0 installation.
+
+9.0.0 - 2026-12-12
+------------------
+
+  - Breaking change. Retire automatic release upgrades. The old
+    --upgrade-trixie switch gives migration guidance and exits 2.
+    Continue to support ARM64 Bookworm and Trixie on their own suites.
+  - Validate arguments before acting. Require a normal user and a
+    supported Crostini environment on install and verification runs.
+  - Use flock for mutual exclusion. Preserve checkpoints during checks.
+    Resume interrupted checks with fresh totals. Keep the checkpoint
+    behind failed required packages. Validate reset independently.
+  - Create randomized private logs under ~/.ry-crostini/. Rotate only
+    installer logs in that directory during provisioning.
+  - Back up changed managed files. Preserve unrelated files and all
+    existing game configurations. Reject unsafe write destinations.
+  - Stop on incomplete APT refresh, unexpected Debian suites, unsafe
+    dpkg I/O policy and broken package state. Keep existing holds.
+    Remove automatic source edits, autoremove and timer masks.
+  - Drop the Bookworm backports dependency. Respect existing audio
+    servers and installed codec libraries. Gate versioned audio rules.
+  - Leave graphics selection to the session. Move earlyoom, volatile
+    journal storage and make parallelism behind RY_TUNE_RESOURCES=1.
+  - Remove hard-coded core IDs. Check x86 ELF headers. Read supported
+    Linux GOG ZIP payloads without executing their shell prefixes.
+    Publish extracted directories only when the target is absent.
+  - Check installed package state and launcher contents. Avoid GUI
+    version probes, session imports and Sommelier restarts in checks.
+  - Add offline regression and integration tests. Update the user guide
+    with migration, backup, verification and recovery instructions.
+
+Corrections to historical notes
+-------------------------------
+
+The earlier entries below record past decisions. They are preserved
+as written. Use README.md for current instructions. Historical timing,
+device observations and older test totals have not been reproduced.
+
+  - 8.2.0. Debian main supplies different RetroArch builds by release.
+    A reference to 1.22.2 does not identify either stock ARM64 build.
+    See the Bookworm and Trixie package indexes for version details.
+  - 8.1.43. The list names twelve files. Four malformed markers leave
+    eight omitted markers. The earlier total of nine is inconsistent.
+    BOX64_DYNAREC_FORWARD describes a gap in bytes, not a cache in MB.
+  - 8.1.39. GitHub Flavored Markdown permits multiline code spans.
+    Single-line spans remain a useful readability convention.
+  - 8.1.34. systemctl is-active accepts patterns for loaded units.
+    A successful query can indicate just one matching active unit.
+  - 8.1.32. The host executable is supplied by bind9-host. Installing
+    bind9-dnsutils can pull that package in as a dependency.
+  - 8.1.29 and related entries. The unsafe-io option risks data loss.
+    PipeWire's 48000 Hz is a sample rate. Quantum is measured in frames.
+  - Older backports instructions expired on 2026-08-09. Guest package
+    availability depends on the configured repositories. A historical
+    cros-im packaging issue does not justify permanent blanket holds.
 
 
 8.2.0 - 2026-11-19
