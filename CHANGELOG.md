@@ -4,6 +4,96 @@ Changes for ry-crostini
 Newest first. Versioning is MAJOR.MINOR.PATCH. Line references below
 describe the version named in each entry.
 
+
+9.0.3 - 2027-01-01
+------------------
+
+  - Replace obsolete dbus-x11 with dbus-user-session in GUI_PKGS, remove
+    archived and unused adwaita-qt/adwaita-qt6 from THEME_OPTIONAL_PKGS, and
+    switch THEME_PKGS from the fonts-noto metapackage to fonts-noto-core to
+    avoid pulling unused extra Noto font families alongside explicit GUI_PKGS
+    font selections.
+  - Split GTK 3 and GTK 4 templates so gtk-4.0/settings.ini omits
+    gtk-application-prefer-dark-theme (avoiding libadwaita runtime warnings)
+    and relies on Fontconfig on GTK 4.16+; update fonts.conf DOCTYPE to
+    urn:fontconfig:fonts.dtd and scope GTK 3 INI checks to [Settings].
+  - Unify APT --force-unsafe-io / --force-all inspection between
+    _apt_preflight and read-only _verify_configuration via a shared
+    _apt_has_unsafe_dpkg_options helper over apt-config dump, covering scalar
+    and list keys, Binary::apt(-get):: scopes, #clear, named list items and
+    non-90parallel APT config files.
+  - Support ChromeOS M147+ Baguette milestone detection via
+    /opt/google/cros-containers/etc/lsb-release alongside
+    /dev/.cros_milestone, and warn during APT refresh and verification when
+    the Debian <suite>-security main arm64 index is missing.
+  - Defer persisting --from-step=N checkpoints until after _apt_preflight
+    succeeds so failed preflight checks never clobber an earlier checkpoint.
+  - Add unknown-option rejection (-* exits 2) and MALLOC_ARENA_MAX /
+    MESA_GLTHREAD documentation to run-game; bound Linux ZIP stream
+    decompression in gog-extract to declared entry sizes in 1 MiB chunks;
+    accept #!/bin/bash shebangs on older managed launchers and reject NUL
+    bytes in managed or script launchers in _verify_wrapper.
+  - Detect misplaced aspect or glshader entries inside [sdl] (including
+    headers with inline comments) directly when checking preserved DOSBox-X
+    configs, and check deb822 bookworm-backports.sources alongside
+    bookworm-backports.list.
+  - Reconcile post-restart verification for Crostini sommelier-x Xft DPI and
+    socket-activated PipeWire/WirePlumber units; deduplicate DRM render-node
+    discovery and _probe timeout calls; prune orphaned .log.strip_* tempfiles
+    during log rotation; clean up normal-path tempfiles directly in
+    _write_file_impl; and tighten cleanup/color/timeout/redirection hygiene.
+  - Update --help alignment, Step 8 banner, --upgrade-trixie guidance,
+    LICENSE copyright years (2026-2027) and README.md for ChromeOS M147+
+    Baguette, deprecated UI Debian upgrades, unsupported graphics
+    acceleration, and Debian 12 Bookworm LTS scope.
+
+
+9.0.2 - 2026-12-31
+------------------
+
+  - Fix POSIX sh/dash compatibility on the Bash 5 version guard and tighten
+    the sourcing and stdin execution guard so piped or stdin invocations exit
+    with status 2 instead of falling through past a failed return.
+  - Reject trailing slashes and dot/dotdot segments in HOME to close the
+    lstat symlink-dereference bypass, and normalize trailing slashes on
+    XDG_CONFIG_HOME comparisons.
+  - Preserve terminal cursor position across DECSTBM scroll-region setup and
+    SIGWINCH resizes, disable the progress bar under CI, clamp progress
+    steps, clear the bar on narrow/short terminals, and broaden ANSI log
+    stripping for charset-select and colon-delimited SGR sequences.
+  - Trap HUP/INT/QUIT/TERM inside _save_checkpoint and _write_file_impl
+    subshells with sudo -n cleanup guards so interrupted writes never leak
+    staging tempfiles or incomplete .bak backups; close lock FD 9 and stdin
+    in child helpers.
+  - Align Step 9 retirement checks for /etc/profile.d/ry-crostini-env.sh and
+    /etc/systemd/journald.conf.d/volatile.conf with _managed_header so older
+    8.x headers retire reliably, and read headers SIGPIPE-free and NUL-safe.
+  - Preserve user MESA_SHADER_CACHE_MAX_SIZE overrides in environment.d
+    gpu.conf, drop trailing blank line in 60-ry-crostini.conf when
+    RY_TUNE_RESOURCES=0, and harden unattended APT calls with
+    --force-confdef, Acquire::Retries=3, APT_LISTCHANGES_FRONTEND=none,
+    NEEDRESTART_MODE=l and explicit suite diagnostics.
+  - Harden _verify_wrapper against setuid/setgid/sticky bits, unsafe
+    ~/.local or ~/.local/bin permissions, stat -L and cmp --bytes TOCTOU
+    blind spots, off-line-2 current-version header spoofs, and false failures
+    on preserved custom non-Bash launchers.
+  - Harden embedded launchers: reject unknown leading options in run-x86 and
+    gog-extract, normalize gog-extract paths with os.path.abspath before
+    lexists/mkdir, preflight renameat2(RENAME_NOREPLACE) before unpacking,
+    clean up created parent directories on failure, preserve 128+signum exit
+    codes on HUP/TERM, support tri-cluster CPU affinity and partial
+    RLIMIT_NICE boosts in run-game, and replace sed with literal bash
+    substitution in _wrapper_content.
+  - Select the newest versioned DOSBox-X config with subshell-scoped nullglob,
+    broaden the 8.x DOSBox-X migration warning to 8.1.29-8.2.0, fix
+    .Xresources/GTK/GL awk parsers, add -r checks before grep, and harden
+    /etc/apt/apt.conf.d/90parallel inspection against comments, strings and
+    --no-force-unsafe-io.
+  - Reconcile README.md Tests with the four-file repository layout, align
+    --help and README documentation for MAKEFLAGS, Box64 CALLRET fallback,
+    pre-8.2.0 sommelier.conf, and checkpoint upgrades.
+
+
 9.0.1 - 2026-12-13
 ------------------
 
@@ -29,6 +119,7 @@ describe the version named in each entry.
   - Expand tests for interrupted runs, repeat installation, dependency
     health, configuration migration, archive integrity and diagnostics.
     Document the changes and how to migrate a 9.0.0 installation.
+
 
 9.0.0 - 2026-12-12
 ------------------
@@ -60,6 +151,7 @@ describe the version named in each entry.
   - Add offline regression and integration tests. Update the user guide
     with migration, backup, verification and recovery instructions.
 
+
 Corrections to historical notes
 -------------------------------
 
@@ -67,6 +159,9 @@ The earlier entries below record past decisions. They are preserved
 as written. Use README.md for current instructions. Historical timing,
 device observations and older test totals have not been reproduced.
 
+  - 9.0.0 and 9.0.1. The offline regression and integration test scripts
+    mentioned in these entries are not shipped in this repository tree; see
+    README.md for the local static and verification checks.
   - 8.2.0. Debian main supplies different RetroArch builds by release.
     A reference to 1.22.2 does not identify either stock ARM64 build.
     See the Bookworm and Trixie package indexes for version details.

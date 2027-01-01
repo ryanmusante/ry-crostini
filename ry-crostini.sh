@@ -1,20 +1,27 @@
 #!/usr/bin/env bash
-# ry-crostini.sh v9.0.1 (2026-12-13) — ARM64 Debian on ChromeOS.
-# Run as the container user. The installer needs Bash, regardless of login shell.
+# ry-crostini.sh v9.0.3 (2027-01-01) — ARM64 Debian on ChromeOS.
+# Run as the normal Linux user. The installer needs Bash, regardless of login shell.
+if [ -z "${BASH_VERSION:-}" ]; then
+    printf 'Bash 5 or newer is required.\n' >&2
+    exit 1
+fi
 if (( BASH_VERSINFO[0] < 5 )); then
     printf 'Bash 5 or newer is required.\n' >&2
     exit 1
 fi
-if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then
+if (return 0 2>/dev/null); then
     printf 'Run this installer as a program, do not source it.\n' >&2
     return 2
+elif [[ -z "${BASH_SOURCE[0]:-}" ]]; then
+    printf 'Run this installer from a file, not standard input.\n' >&2
+    exit 2
 fi
 set -euo pipefail
 shopt -s inherit_errexit
 umask 022
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/sbin:/usr/local/bin
 unset CDPATH BASH_ENV ENV
-readonly SCRIPT_NAME="ry-crostini.sh" SCRIPT_VERSION="9.0.1" EXPECTED_ARCH="aarch64"
+readonly SCRIPT_NAME="ry-crostini.sh" SCRIPT_VERSION="9.0.3" EXPECTED_ARCH="aarch64"
 printf -v _START_EPOCH '%(%s)T' -1
 LOG_FILE=""
 _LOG_READY=false
@@ -26,6 +33,7 @@ _INSTALL_FAILURES=0
 _checkpoint=0
 _PROGRESS_ENABLED=false
 _PROGRESS_STEP=0
+_PROGRESS_LAST_ROW=0
 _received_signal=""
 
 # Signal handlers exit through cleanup with conventional status 128 + signal.
@@ -43,7 +51,11 @@ cleanup() {
     set +e
     _progress_cleanup
     if [[ -n "$_received_signal" ]]; then
-        warn "Interrupted by SIG$_received_signal. Check package state before resuming."
+        if $SKIP_INSTALL; then
+            warn "Interrupted by SIG$_received_signal."
+        else
+            warn "Interrupted by SIG$_received_signal. Check package state before resuming."
+        fi
     elif (( rc != 0 && rc != 3 )) && $_LOG_READY; then
         warn "Stopped with status $rc. See $LOG_FILE"
     fi
@@ -54,7 +66,7 @@ cleanup() {
 }
 
 # Colors
-if [[ -t 1 ]] && [[ -z "${NO_COLOR:-}" ]]; then
+if [[ -t 1 && ${TERM:-dumb} != dumb && -z "${NO_COLOR:-}" ]]; then
     RED='\033[0;31m'
     GREEN='\033[0;32m'
     YELLOW='\033[1;33m'
@@ -71,13 +83,14 @@ readonly _PROGRESS_TOTAL=13
 # _progress_init: reserve bottom terminal line, draw initial bar. Called once after lock+checkpoint.
 # shellcheck disable=SC2317
 _progress_init() {
-    [[ -t 1 && ${TERM:-dumb} != dumb ]] || return 0
+    [[ -t 1 && ${TERM:-dumb} != dumb && -z "${CI:-}" ]] || return 0
     local rows
     rows="$(tput lines 2>/dev/null)" || return 0
     [[ "$rows" =~ ^[0-9]{1,4}$ && "$rows" -ge 5 ]] || return 0
     _PROGRESS_ENABLED=true
-    # Scroll region: rows 1..(N-1); bottom line reserved for progress bar
-    printf '\033[1;%dr' "$((rows - 1))"
+    _PROGRESS_LAST_ROW="$rows"
+    # Reserve bottom row without homing cursor onto existing output.
+    printf '\n\033[1A\0337\033[1;%dr\0338' "$((rows - 1))"
     local ckpt
     ckpt="$(get_checkpoint)"
     _progress_draw "$ckpt"
@@ -88,16 +101,23 @@ _progress_init() {
 _progress_draw() {
     $_PROGRESS_ENABLED || return 0
     local step="${1:-$_PROGRESS_STEP}"
+    [[ "$step" =~ ^[0-9]+$ ]] || step=0
+    if (( step > _PROGRESS_TOTAL )); then step=$_PROGRESS_TOTAL; fi
     _PROGRESS_STEP="$step"
     local rows cols pct filled empty bar_w label bar_f bar_e
     rows="$(tput lines 2>/dev/null)" || return 0
     cols="$(tput cols 2>/dev/null)" || cols=80
     [[ "$rows" =~ ^[0-9]{1,4}$ && "$cols" =~ ^[0-9]{1,4}$ ]] || return 0
-    (( rows >= 5 && cols >= 34 )) || return 0
+    (( rows >= 5 )) || return 0
+    _PROGRESS_LAST_ROW="$rows"
+    if (( cols < 34 )); then
+        printf '\0337\033[%d;1H\033[2K\0338' "$rows"
+        return 0
+    fi
     pct=$((step * 100 / _PROGRESS_TOTAL))
     label="Step ${step}/${_PROGRESS_TOTAL} (${pct}%)"
     bar_w=$((cols - ${#label} - 5))
-    (( bar_w < 10 )) && bar_w=10
+    (( bar_w < 1 )) && bar_w=1
     filled=$((bar_w * step / _PROGRESS_TOTAL))
     empty=$((bar_w - filled))
     printf -v bar_f '%*s' "$filled" ''
@@ -118,15 +138,25 @@ _progress_draw() {
 # shellcheck disable=SC2317,SC2329
 _progress_resize() {
     $_PROGRESS_ENABLED || return 0
-    local rows
+    local rows prev_row="$_PROGRESS_LAST_ROW"
     rows="$(tput lines 2>/dev/null)" || return 0
     # Floor mirrors _progress_init. Disable progress + reset scroll region if terminal <5 rows.
     if [[ ! "$rows" =~ ^[0-9]{1,4}$ || "$rows" -lt 5 ]]; then
         _PROGRESS_ENABLED=false
-        printf '\033[r'
+        printf '\0337\033[r'
+        if [[ "$rows" =~ ^[1-9][0-9]*$ ]]; then
+            printf '\033[%d;1H\033[2K' "$rows"
+        fi
+        printf '\0338'
         return
     fi
-    printf '\033[1;%dr' "$((rows - 1))"
+    # Reset scroll region preserving cursor, keep cursor above bottom bar, clear previous bar row if visible.
+    printf '\0337\033[r\0338\n\033[1A\0337'
+    if (( prev_row > 0 && prev_row != rows && prev_row <= rows )); then
+        printf '\033[%d;1H\033[2K' "$prev_row"
+    fi
+    printf '\033[1;%dr\0338' "$((rows - 1))"
+    _PROGRESS_LAST_ROW="$rows"
     _progress_draw
 }
 
@@ -136,7 +166,8 @@ _progress_cleanup() {
     $_PROGRESS_ENABLED || return 0
     _PROGRESS_ENABLED=false
     local rows
-    rows="$(tput lines 2>/dev/null)" || rows=24
+    rows="$(tput lines 2>/dev/null)" || rows="${_PROGRESS_LAST_ROW:-24}"
+    if [[ ! "$rows" =~ ^[1-9][0-9]{0,3}$ ]]; then rows=24; fi
     # Save cursor → reset scroll region → clear bar line → restore cursor
     printf '\0337\033[r\033[%d;1H\033[2K\0338' "$rows"
 }
@@ -213,9 +244,16 @@ _prompt() {
 _strip_log_ansi() {
     [[ -f "$LOG_FILE" && ! -L "$LOG_FILE" ]] || return 0
     local _tmp
-    _tmp="$(mktemp "${LOG_FILE}.strip_XXXXXXXX")" || { warn "Cannot create tmpfile for ANSI strip"; return 1; }
+    _tmp="$(mktemp -- "${LOG_FILE}.strip_XXXXXXXX")" || { warn "Cannot create tmpfile for ANSI strip"; return 1; }
     # mktemp on Linux creates 0600. Requires GNU sed for \x hex escapes (Crostini ships GNU sed).
-    if LC_ALL=C sed -e 's/\x1b\[[?]*[0-9;]*[A-Za-z]//g' -e 's/\x1b\][^\x07\x1b]*\x07//g' -e 's/\x1b\][^\x1b]*\x1b\\//g' -e 's/\x1bP[^\x1b]*\x1b\\//g' -e 's/\x1b[0-9A-Za-z]//g' -e 's/\x1b//g' "$LOG_FILE" > "$_tmp" 2>/dev/null; then
+    if LC_ALL=C sed \
+        -e 's/\x1b\[[0-9:;<=>?]*[ -\/]*[@-~]//g' \
+        -e 's/\x1b\][^\x07\x1b]*\x07//g' \
+        -e 's/\x1b\][^\x1b]*\x1b\\//g' \
+        -e 's/\x1bP[^\x1b]*\x1b\\//g' \
+        -e 's/\x1b[()*+][0-9A-Za-z]//g' \
+        -e 's/\x1b[0-9A-Za-z]//g' \
+        -e 's/\x1b//g' -- "$LOG_FILE" > "$_tmp" 2>/dev/null; then
         mv -fT -- "$_tmp" "$LOG_FILE" 2>/dev/null || { rm -f -- "$_tmp"; warn "Cannot replace log after ANSI strip"; return 1; }
     else
         rm -f -- "$_tmp"
@@ -261,14 +299,20 @@ _read_checkpoint() {
 }
 
 _save_checkpoint() (
-    local tmp
+    exec 9>&-
+    local tmp=""
+    trap 'if [[ -n "$tmp" ]]; then rm -f -- "$tmp" 2>/dev/null || true; fi' EXIT
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 131' QUIT
+    trap 'exit 143' TERM
     [[ ! -L "$STEP_FILE" && ( ! -e "$STEP_FILE" || -f "$STEP_FILE" ) ]] ||
         die "Invalid checkpoint destination."
     tmp="$(mktemp -- "${STEP_FILE}.tmp.XXXXXXXX")" || die "Cannot stage checkpoint."
-    trap 'rm -f -- "$tmp"' EXIT
     printf '%s %s %s %s\n' "$1" "$SCRIPT_VERSION" "$_global_codename" "${RY_TUNE_RESOURCES:-0}" \
         > "$tmp" || die "Cannot write checkpoint."
     mv -fT -- "$tmp" "$STEP_FILE" || die "Cannot publish checkpoint."
+    tmp=""
     trap - EXIT
 )
 
@@ -291,7 +335,7 @@ should_run_step() {
 run() {
     local -a pipeline_rc
     log "[EXEC] $*"
-    if "$@" 2>&1 | tee -a -- "$LOG_FILE"; then
+    if "$@" </dev/null 9>&- 2>&1 | tee -a -- "$LOG_FILE"; then
         return 0
     else
         pipeline_rc=("${PIPESTATUS[@]}")
@@ -317,14 +361,15 @@ _check_system_path() {
     done
 }
 
-# Only recognize a version marker in the opening comment block. Allow the
-# declarations preceding the marker in older journal and fontconfig files.
+# Only recognize a version marker in the opening comment block (first 8 lines).
+# Allow declarations preceding the marker in older journal and fontconfig files.
 _managed_header() {
-    local line
+    local line count=0
     local marker='^(#|!|<!--)[[:blank:]]+'
     marker+='((.*(—|ry-crostini[.]sh)|(run-game|run-x86|gog-extract) .+)[[:blank:]]+)?'
     marker+='ry-crostini:[0-9]+[.][0-9]+[.][0-9]+[.]?([[:blank:]]|$)'
-    while IFS= read -r line; do
+    while (( count < 8 )) && { IFS= read -r line || [[ -n "$line" ]]; }; do
+        (( count += 1 ))
         if [[ $line =~ $marker ]]; then return 0; fi
         case "$line" in
             ''|'#'*|'!'*|'<?xml '*|'<!DOCTYPE fontconfig '*|'<!-- '*|'[Journal]') ;;
@@ -334,11 +379,30 @@ _managed_header() {
     return 1
 }
 
+# Match system drop-in retirement checks to _write_file_impl's opening-header rule.
+_is_managed_system_file() {
+    local path="$1" header
+    [[ -f "$path" && ! -L "$path" ]] || return 1
+    if [[ -r "$path" ]]; then
+        header="$(LC_ALL=C head -c 8192 -- "$path" 2>/dev/null | LC_ALL=C tr -d '\0')" || return 1
+    else
+        header="$(LC_ALL=C sudo head -c 8192 -- "$path" 9>&- 2>/dev/null | LC_ALL=C tr -d '\0')" || return 1
+    fi
+    _managed_header <<< "$header"
+}
+
 # Keep temporary files local to this invocation.
 # Only static, root-owned configuration locations may be written with sudo.
 _write_file_impl() (
-    local dest=$1 mode=$2 scope=$3 dir tmp backup="" existing=false header
-    local -a prefix=()
+    exec 9>&-
+    local dest=$1 mode=$2 scope=$3 dir tmp="" backup="" backup_pending=false existing=false header
+    local -a prefix=() cleanup_prefix=()
+    trap 'if [[ -n "$tmp" ]]; then "${cleanup_prefix[@]}" rm -f -- "$tmp" 2>/dev/null || true; fi
+          if $backup_pending && [[ -n "$backup" ]]; then "${cleanup_prefix[@]}" rm -f -- "$backup" 2>/dev/null || true; fi' EXIT
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 131' QUIT
+    trap 'exit 143' TERM
     dir="${dest%/*}"
     if [[ "$scope" == system ]]; then
         case "$dest" in
@@ -347,6 +411,7 @@ _write_file_impl() (
         esac
         _check_system_path "$dest"
         prefix=(sudo)
+        cleanup_prefix=(sudo -n)
     else
         [[ "$dest" == "$HOME/"* && "$dest" != */../* ]] || die "Unexpected user path: $dest"
         local parent="$dir"
@@ -359,7 +424,6 @@ _write_file_impl() (
     "${prefix[@]}" mkdir -p -- "$dir" || die "Cannot create $dir"
     if [[ "$scope" == system ]]; then _check_system_path "$dest"; fi
     tmp="$("${prefix[@]}" mktemp -- "$dir/.ry-write.XXXXXXXX")" || die "Cannot stage $dest"
-    trap '"${prefix[@]}" rm -f -- "$tmp"' EXIT
     "${prefix[@]}" tee -- "$tmp" >/dev/null || die "Cannot write $dest"
     "${prefix[@]}" test -s "$tmp" || die "Empty template for $dest"
     "${prefix[@]}" chmod "$mode" -- "$tmp" || die "Cannot set permissions for $dest"
@@ -368,25 +432,36 @@ _write_file_impl() (
     fi
     if [[ -f "$dest" ]]; then
         if [[ "$scope" == seed ]]; then
+            "${prefix[@]}" rm -f -- "$tmp" 2>/dev/null || true
+            tmp=""
+            trap - EXIT
             log "Preserving existing game preferences: $dest"
             return 0
         fi
         existing=true
         if [[ "$scope" == user && ! -O "$dest" ]]; then die "Not owned by you: $dest"; fi
-        header="$("${prefix[@]}" head -n 8 -- "$dest")" || die "Cannot inspect $dest"
+        header="$(LC_ALL=C "${prefix[@]}" head -c 8192 -- "$dest" | LC_ALL=C tr -d '\0')" || die "Cannot inspect $dest"
         # Only a version notice in a leading comment marks a file as managed.
         if ! _managed_header <<< "$header"; then
+            "${prefix[@]}" rm -f -- "$tmp" 2>/dev/null || true
+            tmp=""
+            trap - EXIT
             warn "Preserving unmanaged file: $dest"
             return 0
         fi
         if "${prefix[@]}" cmp -s -- "$dest" "$tmp" &&
            [[ "$("${prefix[@]}" stat -c %a -- "$dest")" == "$mode" ]]; then
+            "${prefix[@]}" rm -f -- "$tmp" 2>/dev/null || true
+            tmp=""
+            trap - EXIT
             log "Unchanged: $dest"
             return 0
         fi
+        backup_pending=true
         backup="$("${prefix[@]}" mktemp -- "${dest}.bak.XXXXXXXX")" || die "Cannot stage backup."
-        "${prefix[@]}" cp -T --preserve=mode,timestamps -- "$dest" "$backup" ||
+        "${prefix[@]}" cp -PT --preserve=mode,timestamps -- "$dest" "$backup" ||
             die "Backup failed for $dest"
+        backup_pending=false
         log "Saved previous file: $backup"
     fi
     if $existing; then
@@ -394,10 +469,14 @@ _write_file_impl() (
             die "Destination changed during update: $dest"
         fi
         "${prefix[@]}" mv -fT -- "$tmp" "$dest" || die "Cannot replace $dest"
+        tmp=""
         trap - EXIT
     else
         # Atomic first creation. Never overwrite something created by another process.
         "${prefix[@]}" ln -T -- "$tmp" "$dest" || die "Cannot create $dest"
+        "${prefix[@]}" rm -f -- "$tmp" 2>/dev/null || true
+        tmp=""
+        trap - EXIT
     fi
     log "Wrote $dest (mode $mode)"
 )
@@ -413,7 +492,8 @@ _write_template() {
         gpu) body="$(_gpu_conf_content)" ;;
         pipewire) body="$(_pw_gaming_content)" ;;
         pipewire-pulse) body="$(_pw_pulse_gaming_content)" ;;
-        gtk) body="$(_gtk_settings_content)" ;;
+        gtk3) body="$(_gtk3_settings_content)" ;;
+        gtk4) body="$(_gtk4_settings_content)" ;;
         *) die "Unknown template for $1" ;;
     esac || die "Cannot render $1"
     [[ "$body" == *@@VERSION@@* ]] || die "Missing template marker for $1"
@@ -429,7 +509,7 @@ _seed_file() {
 
 _check_dpkg_state() {
     local audit
-    audit="$(sudo dpkg --audit)" || die "Cannot audit dpkg."
+    audit="$(sudo dpkg --audit 9>&-)" || die "Cannot audit dpkg."
     [[ -z "$audit" ]] || die "Incomplete transaction. Inspect sudo dpkg --audit before retrying."
 }
 
@@ -437,10 +517,12 @@ _check_dpkg_state() {
 # Force safe unpack I/O even when a separate dpkg.cfg enables unsafe-io.
 readonly -a APT_CHANGE_OPTIONS=(
     --assume-yes --no-remove
+    -o Acquire::Retries=3
     -o APT::Ignore-Hold=false -o APT::Get::allow-change-held-packages=false
     -o APT::Get::force-yes=false -o APT::Get::allow-downgrades=false
     -o APT::Get::AllowUnauthenticated=false
-    -o Dpkg::Options::=--force-confold -o Dpkg::Options::=--no-force-unsafe-io
+    -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold
+    -o Dpkg::Options::=--no-force-unsafe-io
 )
 
 _check_failed_request() {
@@ -454,7 +536,10 @@ _install_set() {
     shift
     # Step 2 handles upgrades. Re-requesting an installed package by name
     # could otherwise select an upgrade even when the package is held.
-    local -a apt_cmd=(sudo DEBIAN_FRONTEND=noninteractive apt-get "${APT_CHANGE_OPTIONS[@]}" --no-upgrade)
+    local -a apt_cmd=(
+        sudo env DEBIAN_FRONTEND=noninteractive APT_LISTCHANGES_FRONTEND=none NEEDRESTART_MODE=l
+        apt-get "${APT_CHANGE_OPTIONS[@]}" --no-upgrade
+    )
     if [[ "${1:-}" == --no-install-recommends ]]; then
         apt_cmd+=(--no-install-recommends)
         shift
@@ -489,7 +574,9 @@ open_chromeos_url() {
     local url=$1 opener
     for opener in garcon-url-handler xdg-open; do
         if command -v "$opener" >/dev/null &&
-           timeout -k 2 10 "$opener" "$url" 9>&- 2>>"$LOG_FILE"; then return 0; fi
+           timeout --kill-after=2s 10s "$opener" "$url" </dev/null 9>&- >>"$LOG_FILE" 2>&1; then
+            return 0
+        fi
     done
     warn "Open this link manually: $url"
 }
@@ -509,7 +596,33 @@ _verify_result() {
 }
 
 _probe() {
-    LC_ALL=C timeout --kill-after=2s 8s "$@" </dev/null 2>/dev/null
+    LC_ALL=C timeout --kill-after=2s 8s "$@" </dev/null 9>&- 2>/dev/null
+}
+
+# Print readable and writable DRM render nodes, one per line.
+_find_render_nodes() {
+    local node found=1
+    for node in /dev/dri/renderD[0-9]*; do
+        if [[ -c "$node" && -r "$node" && -w "$node" ]]; then
+            printf '%s\n' "$node"
+            found=0
+        fi
+    done
+    return "$found"
+}
+
+# Read the host ChromeOS milestone from classic Crostini or Baguette crosvm-tools.
+_cros_milestone() {
+    local val="" lsb=/opt/google/cros-containers/etc/lsb-release
+    if [[ -f /dev/.cros_milestone && -r /dev/.cros_milestone ]]; then
+        val="$(LC_ALL=C head -c 16 -- /dev/.cros_milestone 2>/dev/null | LC_ALL=C tr -d '[:space:]')" || val=""
+    elif [[ -f "$lsb" && -r "$lsb" ]]; then
+        val="$(LC_ALL=C awk -F= '$1 == "CHROMEOS_RELEASE_CHROME_MILESTONE" {
+            gsub(/[[:space:]"]/, "", $2); print $2; exit
+        }' "$lsb" 2>/dev/null)" || val=""
+    fi
+    [[ "$val" =~ ^[0-9]{1,5}$ ]] || return 1
+    printf '%s\n' "$val"
 }
 
 _verify_packages() {
@@ -520,7 +633,8 @@ _verify_packages() {
     # installation state. Ignore foreign architectures and packages needing repair.
     # shellcheck disable=SC2016  # dpkg-query interprets its own field names
     if ! rows="$(LC_ALL=C timeout --kill-after=2s 30s dpkg-query --show \
-        --showformat='${Package}\t${Architecture}\t${db:Status-Status}\t${db:Status-Eflag}\t${Version}\n')"; then
+        --showformat='${Package}\t${Architecture}\t${db:Status-Status}\t${db:Status-Eflag}\t${Version}\n' \
+        </dev/null 9>&- 2>/dev/null)"; then
         _verify_result FAIL dpkg-query "could not read package status"
         return
     fi
@@ -589,37 +703,86 @@ check_file() {
 }
 
 _verify_wrapper() {
-    local name="$1" path="$HOME/.local/bin/$1" first marker expected size mode
+    local name="$1" path="$HOME/.local/bin/$1" parent dir_mode header first="" marker="" expected size mode nul_count
     local LC_ALL=C rc=0
-    if [[ -L "$HOME/.local" || -L "$HOME/.local/bin" ]]; then
-        _verify_result FAIL "$name" "linked launcher directory at $path"
-    elif [[ -L "$path" || ! -O "$path" || ! -f "$path" || ! -s "$path" || ! -r "$path" || ! -x "$path" ]]; then
+    for parent in "$HOME/.local" "$HOME/.local/bin"; do
+        if [[ -L "$parent" || ! -d "$parent" || ! -O "$parent" ]]; then
+            _verify_result FAIL "$name" "unexpected or untrusted launcher directory: $parent"
+            return
+        fi
+        if ! dir_mode="$(stat -c %a -- "$parent")" || (( 8#$dir_mode & 0022 )); then
+            _verify_result FAIL "$name" "unsafe permissions on launcher directory: $parent"
+            return
+        fi
+    done
+    if [[ -L "$path" || ! -O "$path" || ! -f "$path" || ! -s "$path" || ! -r "$path" || ! -x "$path" ]]; then
         _verify_result FAIL "$name" "expected an owned, regular executable at $path"
-    elif ! mode="$(stat -c %a -- "$path")" || (( 8#$mode & 0022 )); then
+        return
+    fi
+    if ! mode="$(stat -c %a -- "$path")" || (( 8#$mode & 07022 )); then
         _verify_result FAIL "$name" "unsafe or unknown permissions on $path"
-    elif ! { IFS= read -r -n 256 first && IFS= read -r -n 512 marker; } < "$path" ||
-         [[ "$first" != '#!/usr/bin/env bash' ]]; then
-        _verify_result FAIL "$name" "expected a Bash launcher with a version comment"
-    elif ! _probe env -u BASH_ENV -u ENV bash -n -- "$path"; then
-        _verify_result FAIL "$name" "Bash syntax check failed or timed out"
-    elif [[ "$marker" != "# $name from ry-crostini:${SCRIPT_VERSION}" ]]; then
-        _verify_result WARN "$name" "custom or older launcher at $path. Review before use."
-    elif ! expected="$(_wrapper_content "$name")" || ! size="$(stat -Lc %s -- "$path")"; then
-        _verify_result FAIL "$name" "could not compare launcher with its template"
-    else
-        # A here-string restores the template's final newline. The C locale
-        # makes the length a byte count, including for UTF-8 shell comments.
-        cmp -s --bytes="$size" -- "$path" - <<< "$expected" || rc=$?
-        if (( rc == 1 )); then
-            _verify_result FAIL "$name" "marked v$SCRIPT_VERSION but differs from its template. Review before use."
-        elif (( rc != 0 )); then
-            _verify_result FAIL "$name" "could not read the launcher for comparison"
-        elif (( size != ${#expected} + 1 )); then
-            _verify_result FAIL "$name" "truncated launcher at $path"
-        elif [[ "$mode" != 700 ]]; then
-            _verify_result WARN "$name" "launcher matches the template but has mode $mode. Expected 700."
+        return
+    fi
+    if ! header="$(LC_ALL=C head -c 8192 -- "$path" 2>/dev/null | LC_ALL=C tr -d '\0')" ||
+       ! nul_count="$(LC_ALL=C tr -cd '\0' < "$path" 2>/dev/null | wc -c)" ||
+       [[ ! "$nul_count" =~ ^[[:space:]]*[0-9]+[[:space:]]*$ ]]; then
+        _verify_result FAIL "$name" "could not inspect launcher at $path"
+        return
+    fi
+    nul_count=$((10#${nul_count//[[:space:]]/}))
+    if _managed_header <<< "$header"; then
+        if (( nul_count > 0 )); then
+            _verify_result FAIL "$name" "unexpected NUL byte in managed launcher at $path"
+        elif ! { IFS= read -r -n 256 first && IFS= read -r -n 512 marker; } < "$path" ||
+           [[ "$first" != '#!/usr/bin/env bash' && "$first" != '#!/bin/bash' && "$first" != '#!/bin/bash '* ]]; then
+            _verify_result FAIL "$name" "expected a Bash launcher with a version comment"
+        elif ! _probe env -u BASH_ENV -u ENV bash -n -- "$path"; then
+            _verify_result FAIL "$name" "Bash syntax check failed or timed out"
+        elif [[ "$marker" != "# $name from ry-crostini:${SCRIPT_VERSION}" ]]; then
+            if LC_ALL=C awk -v v="$SCRIPT_VERSION" 'NR<=8 && index($0, "ry-crostini:" v) {
+                rest = substr($0, index($0, "ry-crostini:" v) + length("ry-crostini:" v))
+                if (rest == "" || rest ~ /^[.[:blank:]]/) { found = 1; exit }
+            } END { exit !found }' <<< "$header"; then
+                _verify_result FAIL "$name" "marked v$SCRIPT_VERSION but differs from its template. Review before use."
+            else
+                _verify_result WARN "$name" "custom or older launcher at $path. Review before use."
+            fi
+        elif ! expected="$(_wrapper_content "$name")" || ! size="$(stat -c %s -- "$path")"; then
+            _verify_result FAIL "$name" "could not compare launcher with its template"
         else
-            _verify_result PASS "$name" "matches v$SCRIPT_VERSION template and passes Bash syntax check"
+            # A here-string restores the template's final newline. The C locale
+            # makes the length a byte count, including for UTF-8 shell comments.
+            cmp -s -- "$path" - <<< "$expected" || rc=$?
+            if (( rc == 1 )); then
+                if (( size < ${#expected} + 1 )); then
+                    _verify_result FAIL "$name" "truncated launcher at $path"
+                else
+                    _verify_result FAIL "$name" "marked v$SCRIPT_VERSION but differs from its template. Review before use."
+                fi
+            elif (( rc != 0 )); then
+                _verify_result FAIL "$name" "could not read the launcher for comparison"
+            elif [[ "$mode" != 700 ]]; then
+                _verify_result WARN "$name" "launcher matches the template but has mode $mode. Expected 700."
+            else
+                _verify_result PASS "$name" "matches v$SCRIPT_VERSION template and passes Bash syntax check"
+            fi
+        fi
+    else
+        IFS= read -r -n 256 first <<< "$header" || true
+        if (( nul_count > 0 )); then
+            if [[ "$first" == '#!'* ]]; then
+                _verify_result FAIL "$name" "unexpected NUL byte in script launcher at $path"
+            else
+                _verify_result WARN "$name" "custom unmanaged launcher at $path. Review before use."
+            fi
+        elif [[ "$first" == '#!/usr/bin/env bash' || "$first" == '#!/bin/bash' || "$first" == '#!/bin/bash '* ]]; then
+            if _probe env -u BASH_ENV -u ENV bash -n -- "$path"; then
+                _verify_result WARN "$name" "custom unmanaged Bash launcher at $path. Review before use."
+            else
+                _verify_result FAIL "$name" "custom Bash launcher failed syntax check or timed out"
+            fi
+        else
+            _verify_result WARN "$name" "custom unmanaged launcher at $path. Review before use."
         fi
     fi
 }
@@ -633,15 +796,15 @@ $SCRIPT_NAME v$SCRIPT_VERSION — Debian ARM64 in ChromeOS Linux
     bash $SCRIPT_NAME --reset [--force]
     bash $SCRIPT_NAME --help | --version
 
-Default     Resume setup or start at step 1. Back up Linux before installation.
---interactive   Review optional ChromeOS settings in step 1.
---from-step=N   Start at step 1–13. Steps 11–13 preserve install progress.
---verify        Run checks 11–13 without sudo, installs or service restarts.
---reset         Clear only this user's checkpoint. Prompts before removal.
---force         Confirm --reset without a prompt. Required off a terminal.
+Default           Resume setup or start at step 1. Back up Linux before installation.
+--interactive     Review optional ChromeOS settings in step 1.
+--from-step=N     Start at step 1–13. Steps 11–13 preserve install progress.
+--verify          Run checks 11–13 without sudo, installs or service restarts.
+--reset           Clear only this user's checkpoint. Prompts before removal.
+--force           Confirm --reset without a prompt. Required off a terminal.
 --upgrade-trixie  Retired. Show migration guidance and stop without changes.
---help          Print this guide.  --version prints the installer version.
---              End options. No positional arguments are accepted.
+--help            Print this guide.  --version prints the installer version.
+--                End options. No positional arguments are accepted.
 
 Steps
   1  Preflight and ChromeOS guidance       2  Refresh and upgrade current Debian
@@ -652,12 +815,12 @@ Steps
  11  Packages, configuration and session  12  Launchers and assets
  13  Report (no independent checks)
 
-Set RY_TUNE_RESOURCES=1 to opt into earlyoom and volatile journal settings.
+Set RY_TUNE_RESOURCES=1 to opt into earlyoom, volatile journal and parallel make defaults.
 Install progress is saved in ~/.ry-crostini-checkpoint. See README.md.
 Install and verification logs are private files under ~/.ry-crostini/.
 
-Exit 0 for success, 1 for failed checks or setup, 2 for invalid usage,
-3 for no checks. HUP, INT, QUIT and TERM return 129, 130, 131 and 143.
+Exit 0 for success, 1 for failed checks or setup, 2 for invalid usage or
+retired upgrade, 3 for no checks. HUP, INT, QUIT and TERM return 129, 130, 131 and 143.
 EOF
 }
 
@@ -697,21 +860,29 @@ case "$_action" in
     version) printf '%s v%s\n' "$SCRIPT_NAME" "$SCRIPT_VERSION"; exit 0 ;;
     upgrade-trixie)
         err "Automatic release upgrades were retired. No changes made."
-        err "Back up Linux and use the ChromeOS upgrade if offered. Review the Debian upgrade notes:"
+        err "Back up Linux first. ChromeOS M147+ deprecated UI Debian upgrades and provisions Debian 13 (Trixie) in Baguette for new setups:"
+        err "https://developers.google.com/chromeos/app-development/develop/news"
+        err "For manual in-place migration guidance, review:"
         err "https://www.debian.org/releases/trixie/release-notes/upgrading.en.html"
         exit 2 ;;
     reset)
         if ! $_force && [[ ! -t 0 ]]; then die_usage "Non-interactive --reset requires --force."; fi ;;
 esac
 [[ "$EUID" -ne 0 ]] || die "Run as your normal container user."
-[[ "${HOME:-}" == /* && "$HOME" != / && "$HOME" != *[[:cntrl:]]* &&
+[[ "${HOME:-}" == /* && "$HOME" != / && "$HOME" != */ && "$HOME" != *[[:cntrl:]]* &&
+   "$HOME" != */.. && "$HOME" != */../* && "$HOME" != */. && "$HOME" != */./* &&
    ! -L "$HOME" && -d "$HOME" && -O "$HOME" && -w "$HOME" ]] ||
     die "Expected a writable home directory owned by the current user."
 readonly STEP_FILE="$HOME/.ry-crostini-checkpoint" _LOCK_DIR="$HOME/.ry-crostini"
+_xdg_config_home="${XDG_CONFIG_HOME:-$HOME/.config}"
+while [[ "$_xdg_config_home" == */ && "$_xdg_config_home" != / ]]; do
+    _xdg_config_home="${_xdg_config_home%/}"
+done
 if [[ "$_action" == install ]]; then
     [[ "$(uname -m)" == "$EXPECTED_ARCH" && "$(dpkg --print-architecture)" == arm64 ]] ||
         die "Expected an aarch64 kernel and arm64 Debian user space."
-    [[ -f /dev/.cros_milestone || -d /mnt/chromeos ]] || die "Cannot identify ChromeOS Linux."
+    [[ -f /dev/.cros_milestone || -f /opt/google/cros-containers/etc/lsb-release || -d /mnt/chromeos ]] ||
+        die "Cannot identify ChromeOS Linux."
     [[ "$(_read_os_release ID)" == debian ]] || die "Requires Debian."
     _global_codename="$(_read_os_release VERSION_CODENAME)" || die "Cannot read Debian release information."
     case "$_global_codename" in
@@ -719,7 +890,7 @@ if [[ "$_action" == install ]]; then
         trixie) ;;
         *) die "This version supports Debian bookworm or trixie only." ;;
     esac
-    if [[ "${XDG_CONFIG_HOME:-$HOME/.config}" != "$HOME/.config" && "${_start:-1}" -le 11 ]]; then
+    if [[ "$_xdg_config_home" != "$HOME/.config" && "${_start:-1}" -le 11 ]]; then
         die "Custom XDG_CONFIG_HOME detected. This profile requires the default ~/.config layout."
     fi
     [[ "${RY_TUNE_RESOURCES:-0}" =~ ^[01]$ ]] || die_usage "Set RY_TUNE_RESOURCES to 0 or 1."
@@ -776,10 +947,11 @@ log "$SCRIPT_NAME v$SCRIPT_VERSION on $_global_codename. Starting step $((_check
 log "Log file: $LOG_FILE"
 if ! $SKIP_INSTALL; then
     command -v sudo >/dev/null || die "sudo is required for setup."
-    sudo -v || die "Cannot obtain sudo privileges."
-    if [[ -n "$_start" ]]; then _save_checkpoint "$_checkpoint"; fi
-    find "$_LOCK_DIR" -maxdepth 1 -type f -name 'ry-crostini-????????-??????-????????.log' \
-        -mmin +10080 -delete || warn "Old log rotation failed."
+    sudo -v 9>&- || die "Cannot obtain sudo privileges."
+    find "$_LOCK_DIR" -maxdepth 1 -type f \
+        \( \( -name 'ry-crostini-????????-??????-????????.log' -mmin +10080 \) \
+           -o -name 'ry-crostini-*.log.strip_*' \) \
+        -delete || warn "Old log rotation failed."
 fi
 _progress_init
 
@@ -840,8 +1012,9 @@ _tune_wireplumber() {
 
 # Share config selection between seeding and verification. A new default
 # must not hide a user's older RetroArch or versioned DOSBox-X settings.
-_game_config_path() {
-    local path candidate
+_game_config_path() (
+    local path
+    local -a candidates=()
     case $1 in
         retroarch)
             path=$HOME/.config/retroarch/retroarch.cfg
@@ -855,14 +1028,16 @@ _game_config_path() {
         dosbox-x)
             path=$HOME/.config/dosbox-x/dosbox-x.conf
             if [[ ! -e $path && ! -L $path ]]; then
-                for candidate in "$HOME"/.config/dosbox-x/dosbox-x-[0-9]*.conf; do
-                    if [[ -e $candidate || -L $candidate ]]; then path=$candidate; break; fi
-                done
+                shopt -s nullglob
+                candidates=("$HOME"/.config/dosbox-x/dosbox-x-[0-9]*.conf)
+                if (( ${#candidates[@]} > 0 )); then
+                    path="$(printf '%s\n' "${candidates[@]}" | LC_ALL=C sort -V | awk 'END {print}')"
+                fi
             fi ;;
         *) return 2 ;;
     esac
     printf '%s\n' "$path"
-}
+)
 
 # Keep installation and verification on the same package lists, even on a resumed run.
 CORE_PKGS=(
@@ -892,13 +1067,13 @@ AUDIO_OPTIONAL_PKGS=(libavcodec-extra)
 _standard_codec_installed() {
     _desktop_installed libavcodec59 || _desktop_installed libavcodec61
 }
-THEME_PKGS=(fontconfig fonts-noto fonts-firacode adwaita-icon-theme)
+THEME_PKGS=(fontconfig fonts-noto-core fonts-firacode adwaita-icon-theme)
 THEME_OPTIONAL_PKGS=(
-    qt5-gtk-platformtheme adwaita-qt adwaita-qt6 qt6-gtk-platformtheme
+    qt5-gtk-platformtheme qt6-gtk-platformtheme
     qtwayland5 qt6-wayland gnome-themes-extra
 )
 GUI_PKGS=(
-    xdg-utils xdg-user-dirs dbus-x11 at-spi2-core libnotify-bin xterm
+    xdg-utils xdg-user-dirs dbus-user-session at-spi2-core libnotify-bin xterm
     fonts-noto-cjk fonts-noto-color-emoji fonts-noto-mono fonts-liberation fonts-hack
     gnome-disk-utility
 )
@@ -929,7 +1104,7 @@ _gpu_conf_content() {
     cat <<'EOF'
 # Mesa shader cache preference — ry-crostini:@@VERSION@@
 # Keep Mesa's platform, driver, backend and XDG cache directory detection.
-MESA_SHADER_CACHE_MAX_SIZE=256M
+MESA_SHADER_CACHE_MAX_SIZE=${MESA_SHADER_CACHE_MAX_SIZE:-256M}
 EOF
 }
 
@@ -967,9 +1142,9 @@ pulse.properties.rules = [
 PPEOF
 }
 
-_gtk_settings_content() {
-    cat <<'GTKEOF'
-# GTK 3/4 settings — ry-crostini:@@VERSION@@
+_gtk3_settings_content() {
+    cat <<'GTK3EOF'
+# GTK 3 settings — ry-crostini:@@VERSION@@
 [Settings]
 gtk-application-prefer-dark-theme=1
 gtk-theme-name=Adwaita
@@ -981,13 +1156,47 @@ gtk-xft-antialias=1
 gtk-xft-hinting=1
 gtk-xft-hintstyle=hintslight
 gtk-xft-rgba=none
-GTKEOF
+GTK3EOF
+}
+
+_gtk4_settings_content() {
+    cat <<'GTK4EOF'
+# GTK 4 settings — ry-crostini:@@VERSION@@
+# Omit gtk-application-prefer-dark-theme to avoid libadwaita warnings; GTK 4.16+
+# follows Fontconfig automatically unless gtk-font-rendering=manual is set.
+[Settings]
+gtk-theme-name=Adwaita
+gtk-icon-theme-name=Adwaita
+gtk-font-name=Noto Sans 11
+gtk-cursor-theme-name=Adwaita
+gtk-cursor-theme-size=24
+GTK4EOF
+}
+
+# Inspect resolved apt-config dump output for active --force-unsafe-io or --force-all.
+# Handles comments, #clear directives, scalar or list keys, Binary::apt(-get):: scopes,
+# named list items and comma/split forms identically across preflight and verification.
+_apt_has_unsafe_dpkg_options() {
+    local config="$1"
+    LC_ALL=C awk -F'"' '
+        tolower($1) ~ /^(binary::apt(-get)?::)?dpkg::options(::|[[:space:]]+$)/ {
+            key = tolower($1)
+            scope = (key ~ /^binary::apt::/) ? "a" : ((key ~ /^binary::apt-get::/) ? "g" : "d")
+            option = $2
+            if (option == "--force") { separate[scope] = 1; next }
+            if (!separate[scope] && option !~ /^--force[-=]/) { separate[scope] = 0; next }
+            separate[scope] = 0
+            sub(/^--force[-=]/, "", option)
+            if (option ~ /(^|,)(unsafe-io|all)(,|$)/) { found = 1; exit }
+        }
+        END { exit !found }
+    ' <<< "$config"
 }
 
 # Run these guards even when resuming an install after step 2. Verification
 # never changes package selections, refreshes indices or invokes sudo here.
 _apt_preflight() {
-    local available config audit holds
+    local available config audit holds bp_file
     available="$(df --block-size=1024 --output=avail / | awk 'NR == 2 {print $1}')" \
         || die "Cannot read free space for /"
     [[ "$available" =~ ^[0-9]{1,18}$ ]] || die "Invalid free-space reading for /"
@@ -1005,26 +1214,17 @@ _apt_preflight() {
 
     # Limit inspection to dpkg arguments. Force flags can be comma-separated
     # or follow a separate --force argument. Keep proxy credentials out of logs.
-    config="$(sudo apt-config dump)" || die "Cannot inspect the active APT configuration."
-    if ! LC_ALL=C awk -F'"' '
-        tolower($1) ~ /^(binary::apt-get::)?dpkg::options::/ {
-            option = $2
-            if (option == "--force") { separate = 1; next }
-            if (!separate && option !~ /^--force[-=]/) next
-            separate = 0
-            sub(/^--force[-=]/, "", option)
-            if (option ~ /(^|,)(unsafe-io|all)(,|$)/) exit 1
-        }
-    ' <<< "$config"; then
-        die "Cannot confirm safe dpkg I/O. Review APT force options including /etc/apt/apt.conf.d/90parallel from older runs."
+    config="$(sudo apt-config dump 9>&-)" || die "Cannot inspect the active APT configuration."
+    if _apt_has_unsafe_dpkg_options "$config"; then
+        die "Cannot confirm safe dpkg I/O. Review APT force options including any legacy /etc/apt/apt.conf.d/90parallel."
     fi
     unset config
-    audit="$(sudo dpkg --audit)" || die "dpkg could not audit the package database."
+    audit="$(sudo dpkg --audit 9>&-)" || die "dpkg could not audit the package database."
     if [[ -n "$audit" ]]; then
         err "$audit"
         die "Resolve the issues reported by sudo dpkg --audit before retrying."
     fi
-    if ! holds="$(apt-mark showhold)"; then
+    if ! holds="$(apt-mark showhold 9>&-)"; then
         warn "Could not list package holds. No holds will be changed."
     elif [[ -n "$holds" ]]; then
         log "Preserving existing package holds. Review them with apt-mark showhold."
@@ -1032,20 +1232,23 @@ _apt_preflight() {
     if [[ -f /etc/systemd/system/ry-crostini-cros-pin.service ]]; then
         warn "Review the legacy ry-crostini-cros-pin.service. It can move ChromeOS APT sources at startup."
     fi
-    if [[ -f /etc/apt/sources.list.d/bookworm-backports.list ]]; then
-        warn "Review bookworm-backports.list. Debian updates for this suite ended on 2026-08-09."
-    fi
+    for bp_file in /etc/apt/sources.list.d/bookworm-backports.list /etc/apt/sources.list.d/bookworm-backports.sources; do
+        if [[ -f "$bp_file" ]]; then
+            warn "Review ${bp_file##*/}. Debian updates for this suite ended on 2026-08-09."
+        fi
+    done
 }
 
 _apt_refresh() {
-    local targets origin codename architecture component trusted found=false
-    run sudo DEBIAN_FRONTEND=noninteractive apt-get --error-on=any -o Acquire::Retries=3 update \
+    local targets origin codename architecture component trusted found=false security_found=false
+    run sudo env DEBIAN_FRONTEND=noninteractive APT_LISTCHANGES_FRONTEND=none NEEDRESTART_MODE=l \
+        apt-get --error-on=any -o Acquire::Retries=3 update \
         || die "APT refresh failed. Check connectivity and enabled sources, including obsolete backports, before retrying."
 
     # APT resolves both .list and deb822 sources, including aliases such as
     # stable. Check downloaded binary indices before any package transaction.
     # shellcheck disable=SC2016  # Literal placeholders interpreted by APT
-    targets="$(sudo apt-get indextargets --format '$(ORIGIN)|$(CODENAME)|$(ARCHITECTURE)|$(COMPONENT)|$(TRUSTED)' 'Identifier: Packages')" \
+    targets="$(sudo apt-get indextargets --format '$(ORIGIN)|$(CODENAME)|$(ARCHITECTURE)|$(COMPONENT)|$(TRUSTED)' 'Identifier: Packages' 9>&-)" \
         || die "Cannot read APT index metadata."
     while IFS='|' read -r origin codename architecture component trusted; do
         case "$origin" in
@@ -1060,44 +1263,48 @@ _apt_refresh() {
                 if [[ "$architecture" == arm64 && "$component" == main && "$origin" == Debian ]]; then
                     found=true
                 fi ;;
-            "${_global_codename}-updates"|"${_global_codename}-security"|"${_global_codename}-backports") ;;
-            *) die "Unexpected Debian release in APT for ${_global_codename}. Review apt-cache policy for mixed suites before installing." ;;
+            "${_global_codename}-security")
+                if [[ "$architecture" == arm64 && "$component" == main && "$origin" == Debian ]]; then
+                    security_found=true
+                fi ;;
+            "${_global_codename}-updates"|"${_global_codename}-backports") ;;
+            *) die "Unexpected Debian suite '${codename}' (origin '${origin}') in APT for ${_global_codename}. Review apt-cache policy for mixed or unsupported suites before installing." ;;
         esac
     done <<< "$targets"
     "$found" || die "No Debian ${_global_codename} main arm64 package index found. Check apt-cache policy."
+    "$security_found" || warn "No Debian ${_global_codename}-security main arm64 index enabled (common on default Baguette images). Review APT sources for security updates."
     run sudo apt-get check || die "APT reports a dependency or database error. Resolve it before installing."
 }
 
 if should_run_step 10; then
     _apt_preflight
+    if [[ -n "$_start" ]]; then _save_checkpoint "$_checkpoint"; fi
 fi
 
 # Step 1: Preflight + ChromeOS integration
 if should_run_step 1; then
     step_banner 1 "Crostini preflight and optional ChromeOS settings"
     log "Debian ${_global_codename}, ${EXPECTED_ARCH}, Bash ${BASH_VERSION}, user $(id -un)"
-    if [[ -r /dev/.cros_milestone ]]; then
-        log "ChromeOS milestone file detected."
+    if _ms="$(_cros_milestone)"; then
+        log "ChromeOS milestone ${_ms} detected."
     fi
+    unset _ms
     if [[ -d /mnt/chromeos ]]; then
         log "ChromeOS sharing directory exists at /mnt/chromeos."
     fi
-    _render_found=false
-    for _render in /dev/dri/renderD[0-9]*; do
-        if [[ -c "$_render" && -r "$_render" && -w "$_render" ]]; then
-            log "Accessible DRM render node at ${_render}. Check the application renderer to confirm acceleration."
-            _render_found=true
-            break
-        fi
-    done
-    "$_render_found" || warn "No accessible DRM render node detected. Software rendering may be used."
-    unset _render _render_found
+    if _render_nodes="$(_find_render_nodes)"; then
+        IFS= read -r _render <<< "$_render_nodes"
+        log "Accessible DRM render node at ${_render}. Check the application renderer to confirm acceleration."
+    else
+        warn "No accessible DRM render node detected. Software rendering may be used."
+    fi
+    unset _render _render_nodes
     if _has_capture_dev; then
         log "A capture device is visible. Test the microphone in the intended app."
     else
         log "No direct capture device detected. ChromeOS audio may be routed through a sound server."
     fi
-    if timeout --kill-after=2 8 systemctl --user --quiet is-active 'sommelier@*.service' 'sommelier-x@*.service' 2>/dev/null; then
+    if _probe systemctl --user --quiet is-active 'sommelier@*.service' 'sommelier-x@*.service'; then
         log "An active Sommelier bridge was detected."
     else
         warn "No active Sommelier service detected. Check GUI forwarding in a ChromeOS Terminal session."
@@ -1105,7 +1312,7 @@ if should_run_step 1; then
     if command -v curl >/dev/null 2>&1; then
         if curl --disable --proto '=https' --tlsv1.2 --fail --silent --location --max-redirs 3 \
             --connect-timeout 3 --max-time 8 --output /dev/null \
-            "https://deb.debian.org/debian/dists/${_global_codename}/InRelease"; then
+            "https://deb.debian.org/debian/dists/${_global_codename}/InRelease" </dev/null 9>&-; then
             log "Debian mirror reachable over HTTPS."
         else
             warn "Debian mirror probe failed. APT will check the configured sources."
@@ -1124,12 +1331,21 @@ if should_run_step 1; then
             "GPU features and mouse capture depend on the device, ChromeOS build and app."
         if [[ -t 0 ]]; then
             _prompt '%s' "Open Chromebook Help in a browser? [y/N] "
-            if read -r -t 60 _help_answer && [[ "$_help_answer" =~ ^[Yy]$ ]]; then
-                open_chromeos_url "https://support.google.com/chromebook/answer/9145439"
+            if read -r -t 60 _help_answer; then
+                printf '\n' >> "$LOG_FILE" 2>/dev/null || true
+                if [[ "$_help_answer" =~ ^[Yy]$ ]]; then
+                    open_chromeos_url "https://support.google.com/chromebook/answer/9145439"
+                fi
+            else
+                _prompt '\n'
             fi
             unset _help_answer
             _prompt '%s' "Press Enter to continue (automatic after 5 minutes). "
-            read -r -t 300 _ || true
+            if read -r -t 300 _; then
+                printf '\n' >> "$LOG_FILE" 2>/dev/null || true
+            else
+                _prompt '\n'
+            fi
         fi
     fi
     set_checkpoint 1
@@ -1140,8 +1356,8 @@ fi
 if should_run_step 2; then
     step_banner 2 "Refresh APT and upgrade packages on ${_global_codename} without removals"
     _apt_refresh
-    run sudo DEBIAN_FRONTEND=noninteractive apt-get "${APT_CHANGE_OPTIONS[@]}" --with-new-pkgs \
-        -o Acquire::Retries=3 upgrade \
+    run sudo env DEBIAN_FRONTEND=noninteractive APT_LISTCHANGES_FRONTEND=none NEEDRESTART_MODE=l \
+        apt-get "${APT_CHANGE_OPTIONS[@]}" --with-new-pkgs upgrade \
         || die "Package upgrade failed. Review the log and sudo dpkg --audit before retrying."
     _check_dpkg_state
     run sudo apt-get check || die "Package dependencies need attention after the upgrade."
@@ -1170,12 +1386,12 @@ if should_run_step 3; then
     unset _command _target _link
 
     # The package can terminate applications. Preserve Debian or administrator policy.
-    if [[ -f /etc/default/earlyoom ]] && grep -Fq 'ry-crostini:' /etc/default/earlyoom; then
+    if [[ -f /etc/default/earlyoom && -r /etc/default/earlyoom ]] && grep -Fq 'ry-crostini:' /etc/default/earlyoom 2>/dev/null; then
         warn "Review legacy /etc/default/earlyoom. Existing process preferences have been preserved."
     fi
     if [[ ${RY_TUNE_RESOURCES:-0} == 1 ]] && _desktop_installed earlyoom; then
-        if run sudo systemctl enable --now earlyoom.service &&
-           systemctl is-active --quiet earlyoom.service; then
+        if run sudo timeout --kill-after=5s 30s systemctl enable --now earlyoom.service &&
+           _probe systemctl is-active --quiet earlyoom.service; then
             log "earlyoom active with existing package settings"
         else
             warn "earlyoom not confirmed active. Check systemctl status earlyoom.service."
@@ -1197,25 +1413,22 @@ if should_run_step 5; then
     step_banner 5 "GPU and graphics stack (Mesa, Wayland, X11, Vulkan)"
     install_pkgs_best_effort "${GPU_PKGS[@]}" || warn "Some graphics packages failed"
 
-    _render_found=false
-    for _node in /dev/dri/renderD[0-9]*; do
-        if [[ -c $_node && -r $_node && -w $_node ]]; then
+    if _render_nodes="$(_find_render_nodes)"; then
+        while IFS= read -r _node; do
             log "Accessible GPU render node: $_node"
-            _render_found=true
-        fi
-    done
-    if ! $_render_found; then
+        done <<< "$_render_nodes"
+    else
         warn "No accessible GPU render node. Check ChromeOS support and container permissions."
     fi
     if [[ -n ${DISPLAY:-} ]] && command -v glxinfo &>/dev/null; then
-        if _gl_info="$(LC_ALL=C timeout --kill-after=2 10 glxinfo -B 2>/dev/null)"; then
-            _gl_renderer="$(awk -F': ' '/^OpenGL renderer string/ {print $2; exit}' <<<"$_gl_info")"
+        if _gl_info="$(_probe glxinfo -B)"; then
+            _gl_renderer="$(awk '/^OpenGL renderer string:/ {sub(/^[^:]+: */, ""); print; exit}' <<<"$_gl_info")"
             log "Current GL renderer: ${_gl_renderer:-unknown}"
         else
             warn "Could not query OpenGL through this display"
         fi
     fi
-    unset _node _render_found _gl_info _gl_renderer
+    unset _node _render_nodes _gl_info _gl_renderer
 
     _write_template "${HOME}/.config/environment.d/gpu.conf" gpu
     set_checkpoint 5
@@ -1272,7 +1485,7 @@ WPEOF
         log "Skipping PipeWire 1.4+ rules on this audio stack"
     fi
 
-    if command -v pactl &>/dev/null && timeout --kill-after=2 5 pactl info &>/dev/null; then
+    if command -v pactl &>/dev/null && _probe pactl info >/dev/null; then
         log "PulseAudio-compatible server responded"
     else
         warn "No PulseAudio-compatible server response in this session"
@@ -1290,10 +1503,8 @@ if should_run_step 7; then
     install_pkgs_best_effort "${THEME_PKGS[@]}" || warn "Some theme prerequisites failed"
     install_optional_pkgs "${THEME_OPTIONAL_PKGS[@]}" || warn "Some optional themes unavailable"
 
-    for _gtk in gtk-3.0 gtk-4.0; do
-        _write_template "${HOME}/.config/${_gtk}/settings.ini" gtk
-    done
-    unset _gtk
+    _write_template "${HOME}/.config/gtk-3.0/settings.ini" gtk3
+    _write_template "${HOME}/.config/gtk-4.0/settings.ini" gtk4
 
     write_file "${HOME}/.gtkrc-2.0" <<GTK2EOF
 # Legacy GTK 2 theme — ry-crostini:${SCRIPT_VERSION}
@@ -1326,17 +1537,17 @@ Xcursor.size: 24
 Xcursor.theme: Adwaita
 XRESEOF
     # Merge only our resources, without running the C preprocessor on user content.
-    if [[ -n ${DISPLAY:-} && -f $XRESOURCES && ! -L $XRESOURCES ]] &&
-       grep -Fxq "! ry-crostini:${SCRIPT_VERSION}" "$XRESOURCES" &&
+    if [[ -n ${DISPLAY:-} && -f $XRESOURCES && -r $XRESOURCES && ! -L $XRESOURCES ]] &&
+       grep -Fxq "! ry-crostini:${SCRIPT_VERSION}" "$XRESOURCES" 2>/dev/null &&
        command -v xrdb &>/dev/null; then
-        run timeout --kill-after=2 10 xrdb -nocpp -merge "$XRESOURCES" ||
+        run timeout --kill-after=2s 10s xrdb -nocpp -merge "$XRESOURCES" ||
             warn "Could not merge X resources on this display"
     fi
     unset XRESOURCES
 
     write_file "${HOME}/.config/fontconfig/fonts.conf" <<FCEOF
 <?xml version="1.0"?>
-<!DOCTYPE fontconfig SYSTEM "fonts.dtd">
+<!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">
 <!-- ry-crostini:${SCRIPT_VERSION} -->
 <fontconfig>
   <!-- Keep embedded bitmaps available for color emoji. -->
@@ -1372,10 +1583,10 @@ fi
 
 # Step 8: GUI essentials
 if should_run_step 8; then
-    step_banner 8 "GUI essentials (xterm, session support, fonts and icons)"
+    step_banner 8 "GUI essentials (xterm, session support, fonts and GNOME Disks)"
     install_pkgs_best_effort "${GUI_PKGS[@]}" || warn "Some GUI packages failed"
     if command -v fc-cache &>/dev/null; then
-        run timeout --kill-after=5 120 fc-cache || warn "Font cache update failed"
+        run timeout --kill-after=5s 120s fc-cache || warn "Font cache update failed"
     fi
     _desktop_directory .local share applications || true
     set_checkpoint 8
@@ -1393,15 +1604,14 @@ if should_run_step 9; then
     # Updates can reset entries for temporarily unavailable shared directories.
     # Initialize only when the account has no existing XDG directory settings.
     if _desktop_directory .config &&
-       [[ ${XDG_CONFIG_HOME:-"$HOME/.config"} == "$HOME/.config" &&
-          ! -e $HOME/.config/user-dirs.dirs && ! -L $HOME/.config/user-dirs.dirs &&
+       [[ ! -e $HOME/.config/user-dirs.dirs && ! -L $HOME/.config/user-dirs.dirs &&
           ! -e $HOME/.config/user-dirs.locale && ! -L $HOME/.config/user-dirs.locale ]] &&
        command -v xdg-user-dirs-update &>/dev/null; then
         run xdg-user-dirs-update || warn "XDG user directory initialization failed"
     fi
 
     _profile=/etc/profile.d/ry-crostini-env.sh
-    if [[ -f $_profile && ! -L $_profile ]] && grep -Eq '^# ry-crostini:[0-9]+[.]' "$_profile"; then
+    if _is_managed_system_file "$_profile"; then
         write_file_sudo "$_profile" <<PROFILEEOF
 # ry-crostini:${SCRIPT_VERSION}
 # Retired. User defaults live in ~/.config/environment.d/60-ry-crostini.conf.
@@ -1410,23 +1620,23 @@ PROFILEEOF
     unset _profile
 
     # environment.d influences services started by the user manager. Shell startup varies.
-    _make_default=""
-    if [[ ${RY_TUNE_RESOURCES:-0} == 1 ]]; then
-        _jobs="$(nproc 2>/dev/null || true)"
-        if [[ ! $_jobs =~ ^[1-9][0-9]*$ ]]; then _jobs=1; fi
-        if (( _jobs > 4 )); then _jobs=4; fi
-        _make_default="MAKEFLAGS=\${MAKEFLAGS:--j${_jobs} -l${_jobs}.0}"
-        unset _jobs
-    fi
-    write_file "${HOME}/.config/environment.d/60-ry-crostini.conf" <<ENVEOF
+    _env_body="$(cat <<ENVEOF
 # User service defaults — ry-crostini:${SCRIPT_VERSION}
 EDITOR=\${EDITOR:-vim}
 VISUAL=\${VISUAL:-\${EDITOR}}
 PAGER=\${PAGER:-less}
 LESS=\${LESS:--R -F -X}
-${_make_default}
 ENVEOF
-    unset _make_default
+    )"
+    if [[ ${RY_TUNE_RESOURCES:-0} == 1 ]]; then
+        _jobs="$(nproc 2>/dev/null || true)"
+        if [[ ! $_jobs =~ ^[1-9][0-9]*$ ]]; then _jobs=1; fi
+        if (( _jobs > 4 )); then _jobs=4; fi
+        _env_body+=$'\n'"MAKEFLAGS=\${MAKEFLAGS:--j${_jobs} -l${_jobs}.0}"
+        unset _jobs
+    fi
+    write_file "${HOME}/.config/environment.d/60-ry-crostini.conf" <<< "$_env_body"
+    unset _env_body
     log "For direct wrapper commands, ensure your shell PATH includes ${HOME}/.local/bin"
 
     _journal=/etc/systemd/journald.conf.d/volatile.conf
@@ -1439,8 +1649,10 @@ Storage=volatile
 RuntimeMaxUse=50M
 RuntimeMaxFileSize=10M
 JDEOF
-        log "Journal changes take effect on the next container start"
-    elif [[ -f $_journal && ! -L $_journal ]] && grep -Eq '^# ry-crostini:[0-9]+[.]' "$_journal"; then
+        if _is_managed_system_file "$_journal"; then
+            log "Journal policy applies on the next container start"
+        fi
+    elif _is_managed_system_file "$_journal"; then
         # Retire the old policy, including the audit and severity overrides.
         write_file_sudo "$_journal" <<JDEOF
 # ry-crostini:${SCRIPT_VERSION}
@@ -1451,7 +1663,7 @@ JDEOF
 
     # Never change timer policy. A mask can predate this bootstrap.
     for _timer in apt-daily-upgrade.timer apt-daily.timer fstrim.timer e2scrub_all.timer man-db.timer; do
-        if [[ "$(timeout --kill-after=2 8 systemctl is-enabled "$_timer" 2>/dev/null || true)" == masked* ]]; then
+        if [[ "$(_probe systemctl is-enabled "$_timer" || true)" == masked* ]]; then
             warn "$_timer is masked. Review this existing policy with the administrator."
         fi
     done
@@ -1467,9 +1679,10 @@ if $IS_BOOKWORM; then GAMING_PKGS+=(dosbox); else GAMING_PKGS+=(dosbox-x); fi
 # Generate the same bytes for installation and verification. The templates
 # stay quoted so their shell and Python code is never run by the installer.
 _wrapper_content() {
+    local body
     case "$1" in
         run-x86)
-            sed -e "s/@@VERSION@@/${SCRIPT_VERSION}/" -e "s/@@VTAG@@/v${SCRIPT_VERSION}/" <<'WRAPPER'
+            body="$(cat <<'WRAPPER'
 #!/usr/bin/env bash
 # run-x86 from ry-crostini:@@VERSION@@
 set -euo pipefail
@@ -1477,6 +1690,7 @@ case "${1:-}" in
     --help)    printf 'Usage: run-x86 [--] <program-file> [args...]\nx86_64 ELF uses Box64 if available, otherwise QEMU. i386 uses QEMU.\nDynamic executables may need matching guest libraries.\n'; exit 0 ;;
     --version) printf 'run-x86 @@VTAG@@ from ry-crostini.sh\n'; exit 0 ;;
     --)        shift ;;
+    -*)        printf 'run-x86: unknown option: %q\n' "$1" >&2; exit 2 ;;
 esac
 if [[ $# -lt 1 || -z "$1" ]]; then
     printf 'Usage: run-x86 [--] <program-file> [args...]\n' >&2
@@ -1486,7 +1700,7 @@ fi
 prog="$1"
 shift
 # Use the exact file checked below, including when the basename starts with '-'.
-[[ "$prog" == /* ]] || prog="./$prog"
+[[ "$prog" == /* || "$prog" == ./* || "$prog" == ../* ]] || prog="./$prog"
 if [[ ! -f "$prog" || ! -r "$prog" ]]; then
     printf 'run-x86: expected a readable regular file: %q\n' "$prog" >&2
     exit 2
@@ -1525,9 +1739,9 @@ fi
 printf 'run-x86: no emulator for %s. Install the qemu-user package.\n' "$arch" >&2
 exit 1
 WRAPPER
-            ;;
+            )" || return 1 ;;
         gog-extract)
-            sed -e "s/@@VERSION@@/${SCRIPT_VERSION}/" -e "s/@@VTAG@@/v${SCRIPT_VERSION}/" <<'GOGWRAP'
+            body="$(cat <<'GOGWRAP'
 #!/usr/bin/env bash
 # gog-extract from ry-crostini:@@VERSION@@
 set -euo pipefail
@@ -1535,6 +1749,7 @@ case "${1:-}" in
     --help)    printf 'Usage: gog-extract [--] <installer> [new-output-dir]\nTrusted GOG installers only. Reads Inno Setup .exe or the data/ tree of a ZIP-backed Linux .sh.\nNever runs the installer. The destination must not exist.\n'; exit 0 ;;
     --version) printf 'gog-extract @@VTAG@@ from ry-crostini.sh\n'; exit 0 ;;
     --)        shift ;;
+    -*)        printf 'gog-extract: unknown option: %q\n' "$1" >&2; exit 2 ;;
 esac
 if [[ $# -lt 1 || $# -gt 2 || -z "$1" || ( $# -eq 2 && -z "${2:-}" ) ]]; then
     printf 'Usage: gog-extract [--] <installer> [new-output-dir]\n' >&2
@@ -1548,6 +1763,7 @@ umask 077
 # Isolated mode prevents a downloaded Python module beside the installer from loading.
 exec python3 -I - "$@" <<'GOGPY'
 import ctypes
+import errno
 import lzma
 import os
 from pathlib import Path
@@ -1559,6 +1775,11 @@ import sys
 import tempfile
 import zipfile
 import zlib
+
+
+class SignalInterrupt(BaseException):
+    def __init__(self, signum):
+        self.signum = signum
 
 
 def extract_linux(src, root):
@@ -1575,7 +1796,10 @@ def extract_linux(src, root):
             if parts[0] != "data" or item.is_dir():
                 continue
             mode = item.external_attr >> 16
-            if stat.S_IFMT(mode) not in (0, stat.S_IFREG):
+            file_type = stat.S_IFMT(mode)
+            if file_type == stat.S_IFDIR:
+                continue
+            if file_type not in (0, stat.S_IFREG):
                 skipped += 1
                 continue
             if len(parts) < 2:
@@ -1583,13 +1807,23 @@ def extract_linux(src, root):
             files.append((item, root.joinpath(*parts)))
         if not files:
             raise ValueError("no regular game files in the ZIP data/ directory")
+        if any(item.file_size < 0 for item, _ in files):
+            raise ValueError("negative ZIP entry size")
         if sum(item.file_size for item, _ in files) > shutil.disk_usage(root).free:
             raise ValueError("insufficient disk space for game data")
         for item, dest in files:
             dest.parent.mkdir(parents=True, exist_ok=True)
             with archive.open(item) as stream, dest.open("xb") as output:
-                shutil.copyfileobj(stream, output)
-                if output.tell() != item.file_size:
+                remaining = item.file_size
+                while True:
+                    chunk = stream.read(min(1048576, remaining + 1))
+                    if not chunk:
+                        break
+                    if len(chunk) > remaining:
+                        raise ValueError(f"size mismatch for {item.filename!r}")
+                    output.write(chunk)
+                    remaining -= len(chunk)
+                if remaining != 0:
                     raise ValueError(f"size mismatch for {item.filename!r}")
                 # Retain only the owner execute bit on regular Unix payloads.
                 if item.create_system == 3 and (item.external_attr >> 16) & stat.S_IXUSR:
@@ -1635,46 +1869,98 @@ def publish(root, out):
         raise OSError(number, os.strerror(number), str(out))
 
 
+def probe_renameat2(tmp_dir, out):
+    # Fail fast before unpacking multi-GB archives onto filesystems (such as
+    # Crostini 9p shares under /mnt/chromeos) that reject RENAME_NOREPLACE.
+    probe_src = Path(tmp_dir) / ".probe-src"
+    probe_dst = Path(tmp_dir) / ".probe-dst"
+    probe_src.touch(mode=0o600, exist_ok=False)
+    try:
+        publish(probe_src, probe_dst)
+    except OSError as err:
+        if err.errno in (errno.EINVAL, errno.ENOSYS, errno.EOPNOTSUPP):
+            raise OSError(
+                err.errno,
+                "destination filesystem does not support atomic no-replace renames (extract inside Linux files)",
+                str(out),
+            ) from err
+        raise
+    finally:
+        probe_src.unlink(missing_ok=True)
+        probe_dst.unlink(missing_ok=True)
+
+
+def make_parents(parent, created):
+    missing = []
+    cur = parent
+    while not os.path.lexists(cur):
+        missing.append(cur)
+        if cur == cur.parent:
+            break
+        cur = cur.parent
+    for directory in reversed(missing):
+        directory.mkdir()
+        created.append(directory)
+
+
+def cleanup_parents(created):
+    for directory in reversed(created):
+        try:
+            directory.rmdir()
+        except OSError:
+            pass
+
+
 def interrupt(signum, frame):
-    raise KeyboardInterrupt
+    raise SignalInterrupt(signum)
 
 
-src = Path(sys.argv[1]).absolute()
-out = Path(sys.argv[2] if len(sys.argv) == 3 else src.stem).absolute()
+src = Path(os.path.abspath(sys.argv[1]))
+out = Path(os.path.abspath(sys.argv[2] if len(sys.argv) == 3 else src.stem))
 extract = {".sh": extract_linux, ".exe": extract_windows}.get(src.suffix.lower())
 if not src.is_file() or extract is None:
     print("gog-extract: expected an existing .exe or .sh installer", file=sys.stderr)
     sys.exit(2)
 for sig in (signal.SIGHUP, signal.SIGTERM):
     signal.signal(sig, interrupt)
+created_parents = []
 try:
     if os.path.lexists(out):
         raise FileExistsError(f"destination already exists: {str(out)!r}")
-    out.parent.mkdir(parents=True, exist_ok=True)
+    if extract is extract_windows and shutil.which("innoextract") is None:
+        raise RuntimeError("innoextract is required for .exe installers")
+    make_parents(out.parent, created_parents)
     with tempfile.TemporaryDirectory(prefix=".gog-", dir=out.parent) as tmp:
+        probe_renameat2(tmp, out)
         root = Path(tmp) / "payload"
         root.mkdir(mode=0o700)
         extract(src, root)
         publish(root, out)
+except SignalInterrupt as sig_err:
+    cleanup_parents(created_parents)
+    sys.exit(128 + sig_err.signum)
 except KeyboardInterrupt:
+    cleanup_parents(created_parents)
     sys.exit(130)
 except (OSError, AttributeError, ValueError, RuntimeError, EOFError, subprocess.CalledProcessError,
         zipfile.BadZipFile, zipfile.LargeZipFile, zlib.error, lzma.LZMAError) as error:
+    cleanup_parents(created_parents)
     print(f"gog-extract: extraction failed: {error}", file=sys.stderr)
     sys.exit(1)
 print(f"Extracted to {str(out)!r}")
 GOGPY
 GOGWRAP
-            ;;
+            )" || return 1 ;;
         run-game)
-            sed -e "s/@@VERSION@@/${SCRIPT_VERSION}/" -e "s/@@VTAG@@/v${SCRIPT_VERSION}/" <<'RGWRAP'
+            body="$(cat <<'RGWRAP'
 #!/usr/bin/env bash
 # run-game from ry-crostini:@@VERSION@@
 set -euo pipefail
 case "${1:-}" in
-    --help)    printf 'Usage: run-game [--] <command> [args...]\nLooks up bare command names in PATH, then /usr/games.\nAttempts high-capacity CPU affinity and priority adjustments if available.\nSet RY_GAME_AFFINITY=0 to leave CPU selection to the scheduler.\n'; exit 0 ;;
+    --help)    printf 'Usage: run-game [--] <command> [args...]\nLooks up bare command names in PATH, then /usr/games.\nAttempts high-capacity CPU affinity and priority adjustments if available.\nSet RY_GAME_AFFINITY=0 to leave CPU selection to the scheduler.\nSets MALLOC_ARENA_MAX=2 by default and forwards MESA_GLTHREAD to mesa_glthread.\n'; exit 0 ;;
     --version) printf 'run-game @@VTAG@@ from ry-crostini.sh\n'; exit 0 ;;
     --)        shift ;;
+    -*)        printf 'run-game: unknown option: %q\n' "$1" >&2; exit 2 ;;
 esac
 if [[ $# -lt 1 || -z "$1" ]]; then
     printf 'Usage: run-game [--] <command> [args...]\n' >&2
@@ -1687,6 +1973,7 @@ if command -v python3 >/dev/null 2>&1; then
     python3 -I - "$$" <<'GAMEPY' || printf 'run-game: skipped optional CPU tuning\n' >&2
 import os
 from pathlib import Path
+import resource
 import sys
 
 pid = int(sys.argv[1])
@@ -1697,17 +1984,28 @@ if os.environ.get("RY_GAME_AFFINITY") != "0":
             attr = Path(f"/sys/devices/system/cpu/cpu{cpu}/cpu_capacity")
             capacity[cpu] = int(attr.read_text())
         # A VM may expose no reliable capacity differences. Never assume core IDs.
-        if 0 < min(capacity.values()) < max(capacity.values()):
+        if capacity and 0 < min(capacity.values()) < max(capacity.values()):
             peak = max(capacity.values())
+            floor = min(capacity.values())
             fastest = {cpu for cpu, value in capacity.items() if value == peak}
-            if len(fastest) >= 2:
+            if len(fastest) < 2:
+                fastest = {cpu for cpu, value in capacity.items() if value > floor}
+            if 2 <= len(fastest) < len(capacity):
                 os.sched_setaffinity(pid, fastest)
     except (OSError, ValueError):
         pass
 try:
     current = os.getpriority(os.PRIO_PROCESS, pid)
-    if current > -5:
-        os.setpriority(os.PRIO_PROCESS, pid, max(-5, current - 5))
+    target = max(-5, current - 5)
+    if current > target:
+        try:
+            os.setpriority(os.PRIO_PROCESS, pid, target)
+        except PermissionError:
+            rlim_cur, _ = resource.getrlimit(resource.RLIMIT_NICE)
+            if 0 < rlim_cur <= 40:
+                soft_min = 20 - rlim_cur
+                if current > soft_min:
+                    os.setpriority(os.PRIO_PROCESS, pid, max(target, soft_min))
 except OSError:
     pass
 GAMEPY
@@ -1728,9 +2026,12 @@ if [[ "$1" != */* && -f "/usr/games/$1" && -x "/usr/games/$1" ]] &&
 fi
 exec -- "$@"
 RGWRAP
-            ;;
+            )" || return 1 ;;
         *) return 2 ;;
     esac
+    body="${body//@@VERSION@@/$SCRIPT_VERSION}"
+    body="${body//@@VTAG@@/v$SCRIPT_VERSION}"
+    printf '%s\n' "$body"
 }
 
 if should_run_step 10; then
@@ -1742,7 +2043,7 @@ if should_run_step 10; then
     _optional_games=(unrar)
     if ! $IS_BOOKWORM; then _optional_games+=(box64); fi
     for _game_pkg in "${_optional_games[@]}"; do
-        if _candidate="$(LC_ALL=C apt-cache policy "$_game_pkg" | awk '/Candidate:/ {print $2}')" &&
+        if _candidate="$(LC_ALL=C apt-cache policy "$_game_pkg" </dev/null 9>&- 2>/dev/null | awk '/Candidate:/ {print $2}')" &&
            [[ -n "$_candidate" && "$_candidate" != "(none)" ]]; then
             install_optional_pkgs "$_game_pkg" || warn "Could not install optional package $_game_pkg"
         else
@@ -1833,14 +2134,24 @@ rate=48000
 DBXCFG
     else
         log "Preserving existing $_DBX_CFG"
-        if [[ -f "$_DBX_CFG" && ! -L "$_DBX_CFG" ]] && grep -Eq '^# DOSBox-X .*ry-crostini:8\.2\.0' "$_DBX_CFG"; then
+        if [[ -f "$_DBX_CFG" && -r "$_DBX_CFG" && ! -L "$_DBX_CFG" ]] &&
+           LC_ALL=C awk '
+               /^[[:space:]]*\[/ {
+                   in_sdl = (tolower($0) ~ /^[[:space:]]*\[sdl\][[:space:]]*([#;].*)?$/)
+                   next
+               }
+               in_sdl && tolower($0) ~ /^[[:space:]]*(aspect|glshader)[[:space:]]*=/ {
+                   found = 1; exit
+               }
+               END { exit !found }
+           ' "$_DBX_CFG" 2>/dev/null; then
             warn "Check $_DBX_CFG manually. Move aspect and any glshader setting from [sdl] to [render]."
         fi
     fi
     unset _DBX_CFG
 
     _BOX64_RC="${HOME}/.box64rc"
-    if ! $IS_BOOKWORM && command -v box64 >/dev/null 2>&1; then
+    if ! $IS_BOOKWORM && type -P box64 >/dev/null 2>&1; then
         if [[ ! -e "$_BOX64_RC" && ! -L "$_BOX64_RC" ]]; then
             _seed_file "$_BOX64_RC" <<'RCEOF'
 # Box64 defaults from ry-crostini:@@VERSION@@
@@ -1874,14 +2185,12 @@ _verify_fail=0
 _full_verification=false
 
 _verify_graphics() {
-    local node found=false gl renderer vendor version vk device api kind
-    for node in /dev/dri/renderD[0-9]*; do
-        if [[ -c "$node" && -r "$node" && -w "$node" ]]; then
-            found=true
+    local node nodes found=false gl renderer vendor version vk device api kind
+    if nodes="$(_find_render_nodes)"; then
+        while IFS= read -r node; do
             _verify_result PASS "Accessible render node" "$node"
-        fi
-    done
-    if ! "$found"; then
+        done <<< "$nodes"
+    else
         _verify_result WARN "Render node" "no readable and writable DRM render node detected"
     fi
 
@@ -1938,11 +2247,8 @@ _verify_graphics() {
 
 _verify_session() {
     local bridge xft live xrdb_dump unit milestone
-    if [[ -f /dev/.cros_milestone && -r /dev/.cros_milestone ]]; then
-        milestone="$(head -c 16 /dev/.cros_milestone 2>/dev/null || true)"
-        if [[ "$milestone" =~ ^[0-9]{1,5}$ ]]; then
-            _verify_result INFO "ChromeOS milestone" "$milestone"
-        fi
+    if milestone="$(_cros_milestone)"; then
+        _verify_result INFO "ChromeOS milestone" "$milestone"
     fi
     if [[ -d /mnt/chromeos ]]; then
         _verify_result INFO "ChromeOS sharing" "/mnt/chromeos exists. Verify individual shares in Files."
@@ -1957,14 +2263,16 @@ _verify_session() {
         fi
     done
     if [[ -f "$HOME/.Xresources" && -r "$HOME/.Xresources" && -n "${DISPLAY:-}" ]]; then
-        xft="$(awk '/^[[:space:]]*Xft\.dpi:/ {v=$2} END {print v}' "$HOME/.Xresources" || true)"
+        xft="$(awk '/^[[:space:]]*Xft\.dpi[[:space:]]*:/ {sub(/^[^:]*:[[:space:]]*/, ""); sub(/[[:space:]]*$/, ""); v=$0} END {print v}' "$HOME/.Xresources" || true)"
         if [[ -n "$xft" ]]; then
             if xrdb_dump="$(_probe xrdb -query)"; then
-                live="$(awk '/^Xft\.dpi:/ {v=$2} END {print v}' <<< "$xrdb_dump")"
+                live="$(awk '/^[[:space:]]*Xft\.dpi[[:space:]]*:/ {sub(/^[^:]*:[[:space:]]*/, ""); sub(/[[:space:]]*$/, ""); v=$0} END {print v}' <<< "$xrdb_dump")"
                 if [[ "$live" == "$xft" ]]; then
                     _verify_result PASS "Xft DPI" "$live in both xrdb and .Xresources"
+                elif [[ -n "$live" ]]; then
+                    _verify_result INFO "Xft DPI" "xrdb reports $live; .Xresources requests $xft (sommelier-x does not auto-load ~/.Xresources)"
                 else
-                    _verify_result WARN "Xft DPI" "xrdb reports ${live:-no DPI}. File requests $xft."
+                    _verify_result WARN "Xft DPI" "xrdb reports no DPI; .Xresources requests $xft (merge with xrdb -nocpp -merge ~/.Xresources)"
                 fi
             else
                 _verify_result WARN "Xft DPI" "xrdb query failed or timed out"
@@ -1978,13 +2286,23 @@ _verify_session() {
     fi
     # Connecting a client can auto-start an audio server. Inspect unit state only.
     if _use_pipewire; then
-        for unit in pipewire.service pipewire-pulse.service wireplumber.service; do
+        for unit in pipewire.service pipewire-pulse.service; do
             if _probe systemctl --user is-active --quiet "$unit"; then
                 _verify_result PASS "$unit" "active"
+            elif _probe systemctl --user is-active --quiet "${unit%.service}.socket"; then
+                _verify_result PASS "$unit" "socket active (${unit%.service}.socket listening; starts on demand)"
             else
                 _verify_result WARN "$unit" "activity unconfirmed. Check the user service and audio output."
             fi
         done
+        if _probe systemctl --user is-active --quiet wireplumber.service; then
+            _verify_result PASS "wireplumber.service" "active"
+        elif _probe systemctl --user is-active --quiet pipewire.socket &&
+             [[ "$(_probe systemctl --user is-enabled wireplumber.service || true)" == enabled* ]]; then
+            _verify_result INFO "wireplumber.service" "idle until pipewire.service starts on demand"
+        else
+            _verify_result WARN "wireplumber.service" "activity unconfirmed. Check the user service and audio output."
+        fi
     elif _probe systemctl --user is-active --quiet pulseaudio.service; then
         _verify_result PASS "pulseaudio.service" "active"
     else
@@ -1993,7 +2311,7 @@ _verify_session() {
 }
 
 _verify_configuration() {
-    local cfg="$HOME/.config" ra dbx timer state oldfile gtk field value
+    local cfg="$HOME/.config" ra dbx timer state oldfile gtk field value apt_cfg apt_targets
     check_file "$cfg/environment.d/gpu.conf" "GPU preferences"
     check_file "$cfg/environment.d/qt.conf" "Qt preferences"
     check_file "$cfg/environment.d/60-ry-crostini.conf" "Session defaults"
@@ -2001,7 +2319,26 @@ _verify_configuration() {
     gtk="$cfg/gtk-3.0/settings.ini"
     if [[ -f "$gtk" && -r "$gtk" ]]; then
         for field in gtk-theme-name gtk-font-name; do
-            value="$(awk -F '[[:space:]]*=[[:space:]]*' -v key="$field" '$1==key {v=$2} END {print v}' "$gtk" || true)"
+            value="$(awk -v key="$field" '
+                {
+                    line = $0
+                    sub(/\r$/, "", line)
+                    sub(/^[[:space:]]+/, "", line)
+                    if (line ~ /^\[/) {
+                        in_settings = (line ~ /^\[Settings\][[:space:]]*$/)
+                        next
+                    }
+                    if (in_settings && index(line, key) == 1) {
+                        rest = substr(line, length(key) + 1)
+                        if (rest ~ /^[[:space:]]*=/) {
+                            sub(/^[[:space:]]*=[[:space:]]*/, "", rest)
+                            sub(/[[:space:]]*$/, "", rest)
+                            v = rest
+                        }
+                    }
+                }
+                END { print v }
+            ' "$gtk" || true)"
             _verify_result INFO "GTK 3 file / $field" "${value:-unspecified}"
         done
     fi
@@ -2054,7 +2391,7 @@ _verify_configuration() {
     if [[ ${RY_TUNE_RESOURCES:-0} == 1 ]]; then
         oldfile=/etc/systemd/journald.conf.d/volatile.conf
         check_file "$oldfile" "Journal settings"
-        if [[ -f "$oldfile" ]] && ! grep -Eq '^[[:space:]]*Storage[[:space:]]*=[[:space:]]*volatile[[:space:]]*$' "$oldfile"; then
+        if [[ -f "$oldfile" && -r "$oldfile" ]] && ! grep -Eq '^[[:space:]]*Storage[[:space:]]*=[[:space:]]*volatile[[:space:]]*$' "$oldfile" 2>/dev/null; then
             _verify_result WARN "Journal settings" "volatile storage was requested but this file lacks Storage=volatile"
         fi
         if _probe systemctl is-active --quiet earlyoom.service; then
@@ -2074,20 +2411,32 @@ _verify_configuration() {
             *) _verify_result INFO "$timer" "${state:-state unknown}" ;;
         esac
     done
-    for oldfile in /etc/systemd/system/ry-crostini-cros-pin.service /etc/apt/sources.list.d/bookworm-backports.list; do
+    for oldfile in \
+        /etc/systemd/system/ry-crostini-cros-pin.service \
+        /etc/apt/sources.list.d/bookworm-backports.list \
+        /etc/apt/sources.list.d/bookworm-backports.sources; do
         if [[ -f "$oldfile" ]]; then
             _verify_result WARN "Legacy configuration" "review $oldfile before updating"
         fi
     done
-    if [[ -f /etc/apt/apt.conf.d/90parallel ]] &&
-       grep -q 'unsafe-io' /etc/apt/apt.conf.d/90parallel; then
-        _verify_result WARN "Legacy APT policy" "review unsafe-io in /etc/apt/apt.conf.d/90parallel"
+    if apt_cfg="$(_probe apt-config dump)"; then
+        if _apt_has_unsafe_dpkg_options "$apt_cfg"; then
+            _verify_result WARN "APT dpkg force policy" "active --force-unsafe-io or --force-all in APT configuration. Review apt-config dump and any legacy /etc/apt/apt.conf.d/90parallel."
+        fi
+    else
+        _verify_result WARN "APT dpkg force policy" "could not inspect APT configuration via apt-config dump"
     fi
-    if [[ -f /etc/default/earlyoom ]] && grep -Fq 'ry-crostini:' /etc/default/earlyoom; then
+    # shellcheck disable=SC2016  # Literal placeholders interpreted by APT
+    if apt_targets="$(_probe apt-get indextargets --format '$(ORIGIN)|$(CODENAME)|$(ARCHITECTURE)|$(COMPONENT)' 'Identifier: Packages')" &&
+       grep -Fxq "Debian|${_global_codename}|arm64|main" <<< "$apt_targets" &&
+       ! grep -Fxq "Debian|${_global_codename}-security|arm64|main" <<< "$apt_targets"; then
+        _verify_result WARN "Debian security index" "no ${_global_codename}-security main arm64 index found (common on default Baguette images). Review APT sources."
+    fi
+    if [[ -f /etc/default/earlyoom && -r /etc/default/earlyoom ]] && grep -Fq 'ry-crostini:' /etc/default/earlyoom 2>/dev/null; then
         _verify_result WARN "Legacy earlyoom policy" "review /etc/default/earlyoom"
     fi
     oldfile=/etc/systemd/journald.conf.d/volatile.conf
-    if [[ -f "$oldfile" ]] && grep -Eq '^[[:space:]]*(Audit=no|MaxLevelStore=warning)' "$oldfile"; then
+    if [[ -f "$oldfile" && -r "$oldfile" ]] && grep -Eq '^[[:space:]]*(Audit[[:space:]]*=[[:space:]]*no|MaxLevelStore[[:space:]]*=[[:space:]]*warning)([[:space:]]|$)' "$oldfile" 2>/dev/null; then
         _verify_result WARN "Journal policy" "review $oldfile for restricted diagnostics"
     fi
 }
